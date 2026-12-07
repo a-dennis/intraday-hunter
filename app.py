@@ -440,6 +440,10 @@ with st.sidebar:
     if st.button("Refresh now", width="stretch"):
         st.cache_data.clear()
         st.rerun(scope="app")
+    st.markdown("**Price screen**")
+    ps_on = st.checkbox("Only show stocks priced under Rs 500", False, key="ps_on")
+    ps_max = st.number_input("Maximum price (Rs)", 1.0, 100000.0, 500.0, 50.0, key="ps_max")
+    ps_min = st.number_input("Minimum price (Rs)", 1.0, 100000.0, 50.0, 10.0, key="ps_min")
     with st.expander("Step 1 · Basic filter"):
         pmin = st.number_input("Price at least (Rs)", 1.0, 10000.0, 50.0, 10.0)
         pmax = st.number_input("Price at most (Rs)", 100.0, 100000.0, 5000.0, 100.0)
@@ -453,6 +457,9 @@ with st.sidebar:
         flat = st.number_input("Brokerage per order (Rs)", 0.0, 100.0, 20.0, 5.0)
         pct = st.number_input("Taxes and charges (% of turnover)", 0.0, 0.5, 0.04, 0.01)
 
+if ps_on:
+    pmin, pmax = ps_min, ps_max
+    bmin_price = ps_min
 P = dict(pmin=pmin, pmax=pmax, min_vol=min_vol, risk=risk_amt, capital=capital, lev=lev)
 cfg = {"flat": flat, "pct": pct}
 symbols = tuple(dict.fromkeys(s.strip().upper() for s in wl.replace("\n", " ").replace(",", " ").split() if s.strip()))
@@ -479,6 +486,8 @@ Each stock gets up to **100 points**:
 - **Fresh breakout (30):** price just went above today's high so far, yesterday's high or the 20-day high. Full points if it happened in the last 5 candles (5 minutes each). Older breakouts get fewer points.
 - **VWAP (10):** full points when price is above VWAP (below it on the sell side).
 - **Strong candle (10):** the latest candle closes near its high with a good body and a short upper wick.
+
+**Price screen (sidebar):** switch it on to scan only stocks priced between your minimum and maximum price (default Rs 50 to Rs 500). It works in both Intraday and BTST, and when it is on, BTST uses your minimum price instead of the fixed Rs 100.
 
 Only a light filter is used (price Rs 50 to 5000 and enough volume). The top 10 by score are shown. If none reach your minimum score, the best 5 are shown anyway.
 **Trade plan:** entry just above the breakout level, stop just below it (or the last candle low), target 2x the risk. Shares = your risk amount divided by the risk per share.
@@ -511,16 +520,23 @@ Data is from Yahoo Finance and can be a few minutes late, so check your broker s
         st.markdown(f'<div class="note">The market looks closed (latest candle is {int(lag)} minutes old). You are looking at the '
                     f'last session as a review. Levels are not live.</div>', unsafe_allow_html=True)
 
+    if ps_on:
+        n_rng = sum(1 for d_ in data.values() if len(d_) and ps_min <= float(d_["Close"].iloc[-1]) <= ps_max)
+        st.markdown(f"**Price screen ON: Rs {ps_min:,.0f} to Rs {ps_max:,.0f}, {n_rng} stocks in range**")
+
     tabs = st.tabs(["🏆 Top 10", "📋 All scores", "📈 Chart", "📒 Paper trades"])
 
     # -------------------------------------------------------- top 10
     with tabs[0]:
         if not len(df):
-            st.info("No stock passed the basic filter. Try lowering the volume filter in the sidebar.")
+            st.info("No stocks match this price range. Try a higher maximum price or a lower minimum score." if ps_on else "No stock passed the basic filter. Try lowering the volume filter in the sidebar.")
         else:
             good = df[df.Score >= min_score].head(10)
             if len(good):
                 top = good
+            elif ps_on:
+                top = df.head(0)
+                st.info("No stocks match this price range. Try a higher maximum price or a lower minimum score.")
             else:
                 top = df.head(5)
                 st.markdown('<div class="warn">Quiet market, showing best available.</div>', unsafe_allow_html=True)
@@ -784,7 +800,7 @@ def btst_score(sym, d, P, mood_pts):
     close, hi, lo = c[-1], h[-1], l[-1]
     avg_vol = float(np.mean(v[-21:-1]))
     # Step 1: liquid and above Rs 100 only
-    if close < P["bmin_price"] or avg_vol < P["bmin_vol"] or close <= 0:
+    if close < P["bmin_price"] or (P.get("bmax_price") is not None and close > P["bmax_price"]) or avg_vol < P["bmin_vol"] or close <= 0:
         return None
     chg = (close / c[-2] - 1) * 100
 
@@ -1374,7 +1390,7 @@ Only large liquid stocks above Rs 100 are scanned. Stocks with results due today
         d5all = fetch(tuple(BTST_UNIVERSE))
     except Exception:
         d5all = {}
-    P2 = dict(bmin_price=bmin_price, bmin_vol=bmin_vol, brisk=brisk_amt, capital=capital, lev=lev)
+    P2 = dict(bmax_price=(ps_max if ps_on else None), bmin_price=bmin_price, bmin_vol=bmin_vol, brisk=brisk_amt, capital=capital, lev=lev)
     rows, skipped = [], []
     for sym, d in ddata.items():
         try:
@@ -1420,6 +1436,9 @@ Only large liquid stocks above Rs 100 are scanned. Stocks with results due today
                                  now_ist().strftime("%H:%M:%S")],
                              ["Stocks scanned", "Passed liquidity filter", f"Score {btst_min}+", "Last updated (IST)"]):
         col.markdown(f'<div class="kpi"><b>{val}</b><span>{lab.upper()}</span></div>', unsafe_allow_html=True)
+    if ps_on:
+        n_rng = sum(1 for d_ in ddata.values() if len(d_) and ps_min <= float(d_["Close"].iloc[-1]) <= ps_max)
+        st.markdown(f"**Price screen ON: Rs {ps_min:,.0f} to Rs {ps_max:,.0f}, {n_rng} stocks in range**")
     n_pass = len(df)
     n_good = int((df.Score >= btst_min).sum()) if n_pass else 0
     st.markdown(f"**Stocks scanned: {len(ddata)}, Passed basic filter: {n_pass}, Scored above minimum: {n_good}**")
@@ -1432,11 +1451,14 @@ Only large liquid stocks above Rs 100 are scanned. Stocks with results due today
     t1, t2 = st.tabs(["🌙 Top 10 BTST", "📒 BTST paper trades"])
     with t1:
         if not len(df):
-            st.info("No stock passed the filter. Try lowering the volume filter in the sidebar.")
+            st.info("No stocks match this price range. Try a higher maximum price or a lower minimum score." if ps_on else "No stock passed the filter. Try lowering the volume filter in the sidebar.")
         else:
             good = df[df.Score >= btst_min].head(10)
             if len(good):
                 top, ref_only = good, False
+            elif ps_on:
+                top, ref_only = df.head(0), True
+                st.info("No stocks match this price range. Try a higher maximum price or a lower minimum score.")
             else:
                 top, ref_only = df.head(3), True
                 st.markdown('<div class="warn">No good BTST setup today. Skipping is also a good trade.<br>'
