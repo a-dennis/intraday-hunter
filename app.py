@@ -1868,6 +1868,10 @@ def eb_score(sym, d, P, ctx):
     if clue_rv:
         tags.append("Volume above normal")
     B = p_upvol + p_obv + p_rv
+    if not clue_buyvol:
+        # Green-candle volume must beat red-candle volume. Without it, volume points are capped at 10 of 30
+        # (total volume above normal alone can earn at most 10).
+        B = min(B, 10.0)
 
     # ---------------- C. Not extended (15): 8 for the gain from the DAY LOW, 7 for being near support
     day_low = float(l.min())
@@ -1962,6 +1966,9 @@ def eb_score(sym, d, P, ctx):
             age_cat = "Late (over 30 min)"
             total = max(0.0, total - 15.0)  # an old bounce is mostly over
         tags.insert(0, age_cat)
+    if chg < -2.0:  # down more than 2% today
+        total = max(0.0, total - 10.0)
+        tags.append("Down day")
     if low_vol:  # weak evidence: volume under 0.8x of normal costs 15 points
         total = max(0.0, total - 15.0)
         tags.append("Low volume, weak evidence")
@@ -2002,11 +2009,14 @@ def eb_score(sym, d, P, ctx):
     wide = (risk / entry * 100) > 2.0
     tight = (risk / entry * 100) < 0.5
 
-    if A >= 20 and B >= 15:
+    # The top tag is decided from the same checklist shown on the card, so it can never disagree with it.
+    ck = dict(checks)
+    hl_ok, rc_ok, bv_ok = ck["Higher lows"], ck["Reclaimed VWAP/20-avg"], ck["Buying volume (green candle volume above red)"]
+    if hl_ok and rc_ok and bv_ok:
         label = "Early bounce"
-    elif A >= 16:
+    elif hl_ok or rc_ok:
         label = "Bounce shape"
-    elif B >= 18 and not low_vol:
+    elif bv_ok:
         label = "Buying volume"
     else:
         label = "Watchlist"
@@ -2036,6 +2046,7 @@ Each stock gets up to **100 points** from 5-minute and daily data:
 - **Volume build-up (30):** volume on green candles is higher than on red candles over the last 12 to 24 candles (12, full points at 1.5x or more), On-Balance Volume or the Accumulation/Distribution line is rising while price is flat (9), and today's volume is above normal for this time of day (9, full points at 1.5x).
 - **Not extended (15):** measured from the day's low. A gain of 1% or less from the day low gets full points (8), fewer from 1% to 1.5%, none above 1.5% (tag "Late"). Price within 2% of today's low or yesterday's low (7). A stock up more than 3% on the day is still capped low.
 - **Bounce age:** minutes since the turn began (first higher low or first strong green candle after the low). Fresh is under 15 min, Maturing 15 to 30 min, Late over 30 min (minus 15 points). When scores are close, fresh bounces are listed first.
+- **Cards need at least 2 of the 5 clues ticked.** Volume points are based on green-candle volume against red-candle volume; without the Buying volume tick, volume points are capped at 10 of 30. Down more than 2% today: minus 10 and tag "Down day". A negative headline in the last 24 hours (management change, regulatory/probe, downgrade): minus 10 and tag "Negative news, be careful".
 - **Setting up (before the turn):** a watchlist above the cards of stocks near the day low or support with buying volume rising, RSI under 40 and a first higher low forming. Watch only: no entry or target.
 - **Smart-money clues (15):** yesterday's delivery % above its 20-day average (up to 6), and a bulk or block deal where buyers outweighed sellers in the last 3 trading days we know of (bulk 5, block 9). If NSE cannot be reached these parts are skipped and the card says so.
 - **Market support (10):** Nifty 50 flat or up today (6) and above its 20-day average (4). A red banner shows if Nifty is down more than 1%.
@@ -2099,30 +2110,79 @@ Each stock gets up to **100 points** from 5-minute and daily data:
     if len(df):
         df = df.sort_values("Score", ascending=False).reset_index(drop=True)
 
-    good_n = int((df.Score >= eb_min).sum()) if len(df) else 0
-    c = st.columns(4)
-    for col, val, lab in zip(c, [len(data), len(df), good_n, now_ist().strftime("%H:%M:%S")],
-                             ["Stocks scanned", "Passed basic filter", f"Score {eb_min}+", "Last updated (IST)"]):
-        col.markdown(f'<div class="kpi"><b>{val}</b><span>{lab.upper()}</span></div>', unsafe_allow_html=True)
-    if ps_on:
-        st.markdown(f"**Price screen ON: Rs {ps_min:,.0f} to Rs {ps_max:,.0f}**")
-
     if not len(df):
         st.info("No stock passed the basic filter. Try lowering the volume filter or widening the price range." if not ps_on
                 else "No stocks match this price range. Try a higher maximum price.")
         return
-    # Fresh bounces first when scores are close (within about 3 points): small bonus used for ordering only.
-    df["_rank"] = df.Score + df.AgeCat.map(lambda x: 3.0 if x.startswith("Fresh") else (1.5 if x.startswith("Maturing") else 0.0))
-    df = df.sort_values("_rank", ascending=False).reset_index(drop=True)
-    good = df[df.Score >= eb_min].head(10)
+
+    # Negative news check (last 24 hours): minus 10 points and a tag. Only the stocks that could reach the cards are checked,
+    # and the check repeats until every card is checked, so a penalised stock is replaced by the next one (also checked).
+    NEG_TAGS = ("Management change", "Regulatory/Fraud/Probe", "Downgrade")
+    neg = {}
+
+    def _check_news(syms):
+        def one(sy):
+            try:
+                return any(x["tag"] in NEG_TAGS and x["age_h"] <= 24 for x in get_news(sy))
+            except Exception:
+                return False
+        try:
+            with ThreadPoolExecutor(max_workers=5) as ex:
+                futs = {sy: ex.submit(one, sy) for sy in syms}
+                for sy, f in futs.items():
+                    try:
+                        neg[sy] = bool(f.result(timeout=10))
+                    except Exception:
+                        neg[sy] = False
+        except Exception:
+            for sy in syms:
+                neg.setdefault(sy, False)
+
+    def _adjust(d0):
+        d1 = d0.copy()
+        d1["Score"] = [max(0.0, sc - 10.0) if neg.get(sy) else sc for sy, sc in zip(d1.Symbol, d1.Score)]
+        d1["tags"] = [tg + ["Negative news, be careful"] if neg.get(sy) else tg for sy, tg in zip(d1.Symbol, d1.tags)]
+        # Fresh bounces first when scores are close (within about 3 points): small bonus used for ordering only.
+        d1["_rank"] = d1.Score + d1.AgeCat.map(lambda x: 3.0 if x.startswith("Fresh") else (1.5 if x.startswith("Maturing") else 0.0))
+        return d1.sort_values("_rank", ascending=False).reset_index(drop=True)
+
+    def _passing(d1):
+        # A stock needs at least 2 of the 5 clues ticked to appear as a card.
+        return d1[(d1.Score >= eb_min) & (d1.nclues >= 2)].head(10)
+
+    d_adj = _adjust(df)
+    for _ in range(10):
+        cand = _passing(d_adj)
+        if not len(cand):
+            cand = d_adj[d_adj.nclues >= 2].sort_values("Score", ascending=False).head(3)
+        need = [sy for sy in cand.Symbol if sy not in neg]
+        if not need:
+            break
+        _check_news(need)
+        d_adj = _adjust(df)
+    df = d_adj
+
+    good_n = len(_passing(df)) if len(df) else 0
+    c = st.columns(4)
+    for col, val, lab in zip(c, [len(data), len(df), int(((df.Score >= eb_min) & (df.nclues >= 2)).sum()), now_ist().strftime("%H:%M:%S")],
+                             ["Stocks scanned", "Passed basic filter", f"Score {eb_min}+ and 2+ clues", "Last updated (IST)"]):
+        col.markdown(f'<div class="kpi"><b>{val}</b><span>{lab.upper()}</span></div>', unsafe_allow_html=True)
+    if ps_on:
+        st.markdown(f"**Price screen ON: Rs {ps_min:,.0f} to Rs {ps_max:,.0f}**")
+
+    good = _passing(df)
     ref_only = False
     if len(good):
         top = good
     else:
-        top = df.sort_values("Score", ascending=False).head(3)
+        top = df[df.nclues >= 2].sort_values("Score", ascending=False).head(3)
         ref_only = True
-        st.markdown('<div class="warn">Nothing reached your minimum score. Showing the top 3 <b>for reference only</b>.</div>',
-                    unsafe_allow_html=True)
+        if len(top):
+            st.markdown('<div class="warn">Nothing reached your minimum score with at least 2 clues. Showing the top 3 <b>for reference only</b>.</div>',
+                        unsafe_allow_html=True)
+        else:
+            st.markdown('<div class="warn">No stock has at least 2 of the 5 clues right now, so there are no cards. '
+                        'See the Setting up list below.</div>', unsafe_allow_html=True)
     # ---- Setting up (before the turn): watchlist only, no entry or target, not tradable here
     st.markdown("##### Setting up (before the turn)")
     wl_df = df[(df.Setup) & (~df.Symbol.isin(set(top.Symbol)))].sort_values("RSI").head(10)
