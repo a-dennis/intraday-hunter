@@ -437,6 +437,7 @@ with st.sidebar:
     st.markdown("**Early Bounce**")
     eb_min = st.slider("Minimum score (Early Bounce)", 0, 100, 55, 5)
     eb_risk = st.number_input("Risk per Early Bounce trade (Rs)", 50, 100000, 500, 50)
+    eb_every = st.selectbox("Early Bounce refresh every", ["1 minute", "2 minutes"], index=1)
     auto = st.checkbox("Auto refresh during market hours", True)
     show_why = st.checkbox("Show news and move reason", True)
     every = st.selectbox("Refresh every", ["1 minute", "2 minutes"], index=1)
@@ -1868,15 +1869,18 @@ def eb_score(sym, d, P, ctx):
         tags.append("Volume above normal")
     B = p_upvol + p_obv + p_rv
 
-    # ---------------- C. Not extended (15): 8 for the move today, 7 for being near support
-    if chg > 3:
-        p_chg = 0.0
-    elif chg > 2:
-        p_chg = ramp(chg, [2, 3], [8, 0])
-    elif chg >= 0:
+    # ---------------- C. Not extended (15): 8 for the gain from the DAY LOW, 7 for being near support
+    day_low = float(l.min())
+    gain_low = (ltp / day_low - 1) * 100  # gain from the day's low %
+    swing_ref = float(l[piv[-1]]) if piv else day_low
+    gain_swing = (ltp / swing_ref - 1) * 100  # gain from the last swing low %
+    if gain_low <= 1.0:
         p_chg = 8.0
+    elif gain_low <= 1.5:
+        p_chg = ramp(gain_low, [1.0, 1.5], [8, 0])
     else:
-        p_chg = ramp(chg, [-3, -1, 0], [2, 6, 8])  # a small dip is fine, a big fall is not a bounce yet
+        p_chg = 0.0
+        tags.append("Late")
     support = min(float(l.min()), float(prev.Low.min()))  # day low or yesterday's low, whichever is lower
     dist = (ltp - float(l.min())) / ltp * 100
     dist_sup = (ltp - support) / ltp * 100
@@ -1934,6 +1938,30 @@ def eb_score(sym, d, P, ctx):
         E += 4.0
 
     total = A + B + C + Dp + E
+
+    # ---------------- Bounce age: minutes since the turn began (first higher low or first strong green candle after the low)
+    turn_idx = None
+    for p_ in piv:
+        if p_ > il and l[p_] > l[il]:
+            turn_idx = p_
+            break
+    for i_ in range(il + 1, n):
+        rg = h[i_] - l[i_]
+        body = c[i_] - o[i_]
+        if rg > 0 and body > 0 and body / rg >= 0.6 and body / o[i_] * 100 >= 0.1:
+            turn_idx = i_ if turn_idx is None else min(turn_idx, i_)
+            break
+    age_min, age_cat = None, ""
+    if turn_idx is not None:
+        age_min = max(0.0, (t.index[-1] - t.index[turn_idx]).total_seconds() / 60)
+        if age_min < 15:
+            age_cat = "Fresh (under 15 min)"
+        elif age_min <= 30:
+            age_cat = "Maturing (15 to 30 min)"
+        else:
+            age_cat = "Late (over 30 min)"
+            total = max(0.0, total - 15.0)  # an old bounce is mostly over
+        tags.insert(0, age_cat)
     if low_vol:  # weak evidence: volume under 0.8x of normal costs 15 points
         total = max(0.0, total - 15.0)
         tags.append("Low volume, weak evidence")
@@ -1947,6 +1975,13 @@ def eb_score(sym, d, P, ctx):
               ("High delivery yesterday (above 20-day average)", bool(clue_del)),
               ("Bulk/block deal buy", bool(clue_deal))]
     clues = sum(1 for _, ok in checks if ok)
+
+    # ---------------- "Setting up (before the turn)": near the low or support, buying volume rising, RSI under 40,
+    # first higher low just forming. Watch only, no entry or target.
+    g6, g_prev6 = float(v[-6:][c[-6:] > o[-6:]].sum()), float(v[-12:-6][c[-12:-6] > o[-12:-6]].sum()) if n >= 12 else 0.0
+    forming = (il <= n - 3) and (float(l[il + 1:].min()) > l[il]) and hl <= 1 and gain_low <= 1.0
+    near_sup = (ltp - support) / ltp * 100
+    setup = bool(near_sup <= 1.0 and min(dist, near_sup) >= -1.0 and g6 > g_prev6 and upx >= 1.0 and r_now < 40 and forming)
 
     # ---------------- trade plan
     entry = float(h[-3:].max()) * 1.001  # just above the high of the last 3 candles
@@ -1984,6 +2019,9 @@ def eb_score(sym, d, P, ctx):
         "PrevClose": round(pc, 2), "PrevDate": prior_days[-1].strftime("%a %d %b"),
         "tags": tags, "nclues": clues, "data_note": data_note, "deliv_txt": deliv_txt or "",
         "UpVol": round(upx, 2), "Hl": hl,
+        "GainLow": round(gain_low, 2), "GainSwing": round(gain_swing, 2),
+        "AgeMin": age_min, "AgeCat": age_cat, "LastTime": t.index[-1].strftime("%H:%M"),
+        "Setup": setup, "RSI": round(float(r_now), 1), "NearSup": round(float(near_sup), 2),
     }
 
 
@@ -1996,7 +2034,9 @@ def eb_body():
 Each stock gets up to **100 points** from 5-minute and daily data:
 - **Bounce shape (30):** it fell in the last 3 to 5 days or dropped earlier today (8), made higher lows on the 5-minute chart (10, full points for 2 or more), just moved back above VWAP or the 20-candle average in the last 6 candles (6), and RSI(14) is turning up from below 45 (6).
 - **Volume build-up (30):** volume on green candles is higher than on red candles over the last 12 to 24 candles (12, full points at 1.5x or more), On-Balance Volume or the Accumulation/Distribution line is rising while price is flat (9), and today's volume is above normal for this time of day (9, full points at 1.5x).
-- **Not extended (15):** up 0% to 2% today gets full points (8), fewer from 2% to 3%, none above 3%. Price within 2% of today's low or yesterday's low (7).
+- **Not extended (15):** measured from the day's low. A gain of 1% or less from the day low gets full points (8), fewer from 1% to 1.5%, none above 1.5% (tag "Late"). Price within 2% of today's low or yesterday's low (7). A stock up more than 3% on the day is still capped low.
+- **Bounce age:** minutes since the turn began (first higher low or first strong green candle after the low). Fresh is under 15 min, Maturing 15 to 30 min, Late over 30 min (minus 15 points). When scores are close, fresh bounces are listed first.
+- **Setting up (before the turn):** a watchlist above the cards of stocks near the day low or support with buying volume rising, RSI under 40 and a first higher low forming. Watch only: no entry or target.
 - **Smart-money clues (15):** yesterday's delivery % above its 20-day average (up to 6), and a bulk or block deal where buyers outweighed sellers in the last 3 trading days we know of (bulk 5, block 9). If NSE cannot be reached these parts are skipped and the card says so.
 - **Market support (10):** Nifty 50 flat or up today (6) and above its 20-day average (4). A red banner shows if Nifty is down more than 1%.
 
@@ -2071,18 +2111,38 @@ Each stock gets up to **100 points** from 5-minute and daily data:
         st.info("No stock passed the basic filter. Try lowering the volume filter or widening the price range." if not ps_on
                 else "No stocks match this price range. Try a higher maximum price.")
         return
+    # Fresh bounces first when scores are close (within about 3 points): small bonus used for ordering only.
+    df["_rank"] = df.Score + df.AgeCat.map(lambda x: 3.0 if x.startswith("Fresh") else (1.5 if x.startswith("Maturing") else 0.0))
+    df = df.sort_values("_rank", ascending=False).reset_index(drop=True)
     good = df[df.Score >= eb_min].head(10)
     ref_only = False
     if len(good):
         top = good
     else:
-        top = df.head(3)
+        top = df.sort_values("Score", ascending=False).head(3)
         ref_only = True
         st.markdown('<div class="warn">Nothing reached your minimum score. Showing the top 3 <b>for reference only</b>.</div>',
                     unsafe_allow_html=True)
+    # ---- Setting up (before the turn): watchlist only, no entry or target, not tradable here
+    st.markdown("##### Setting up (before the turn)")
+    wl_df = df[(df.Setup) & (~df.Symbol.isin(set(top.Symbol)))].sort_values("RSI").head(10)
+    if len(wl_df):
+        st.markdown('<div class="note"><b>Watch, not a trade yet.</b> Near the day low or support, buying volume rising, RSI under 40, '
+                    'first higher low just forming. No entry or target is given.</div>', unsafe_allow_html=True)
+        wrows = "".join(
+            f'<tr><td><b>{_html.escape(w.Symbol)}</b></td><td>{w.LTP:.2f}</td><td>{w.GainLow:+.2f}%</td><td>{w.NearSup:.2f}%</td>'
+            f'<td>{w.RSI:.0f}</td><td>{w.UpVol:.1f}x</td><td>{w.LastTime}</td><td>Watch, not a trade yet</td></tr>'
+            for w in wl_df.itertuples())
+        st.markdown('<table style="width:100%;font-size:13px"><tr><th align="left">Stock</th><th align="left">Price</th>'
+                    '<th align="left">From day low</th><th align="left">Above support</th><th align="left">RSI</th>'
+                    '<th align="left">Green/red volume</th><th align="left">Latest candle</th><th align="left"></th></tr>'
+                    + wrows + '</table>', unsafe_allow_html=True)
+    else:
+        st.caption("No stock is setting up right now.")
     why = why_map(top, data, "intraday")
     cols = st.columns(3)
     for idx, (_, r) in enumerate(top.iterrows()):
+        age_txt = f"{r.AgeMin:.0f} min" if r.AgeMin is not None and r.AgeMin == r.AgeMin else "not turned yet"
         chips = "".join(f"<span>{nm} {v:.0f}/{mx}</span>" for nm, v, mx in
                         [("Bounce", r.Bounce, 30), ("Volume", r.Volume, 30), ("Not extended", r.NotExt, 15),
                          ("Delivery/deals", r.Clues, 15), ("Market", r.Market, 10)])
@@ -2105,6 +2165,8 @@ Each stock gets up to **100 points** from 5-minute and daily data:
             f'<div class="sub">Shares for Rs {eb_risk:,} risk: <b>{int(r.Qty)}</b> (risk Rs {r["Risk/sh"]:.2f} per share, reward 2x)</div>',
             wide,
             f'<div class="sub">Prev close: {r.PrevClose:.2f} ({r.PrevDate})</div>',
+            f'<div class="sub">Gain from day low: {r.GainLow:.2f}% | Bounce age: {age_txt}</div>',
+            f'<div class="sub">Latest candle: {r.LastTime}</div>',
             f'<div>{tagh}</div>',
             f'<div class="sub"><b>Accumulation clues: {int(r.nclues)} of 5 present</b> (possible signs only, not proof)</div>',
             checklist,
@@ -2147,4 +2209,5 @@ with main_tabs[0]:
 with main_tabs[1]:
     st.fragment(btst_body)()
 with main_tabs[2]:
-    st.fragment(run_every=_run_every)(eb_safe)()
+    _eb_run_every = ("60s" if eb_every.startswith("1") else "120s") if (auto and market_open()) else None
+    st.fragment(run_every=_eb_run_every)(eb_safe)()
