@@ -435,7 +435,7 @@ with st.sidebar:
     btst_min = st.slider("Minimum score (BTST)", 0, 100, 50, 5)
     brisk_amt = st.number_input("Risk per BTST trade (Rs)", 50, 100000, 500, 50)
     st.markdown("**Early Bounce**")
-    eb_min = st.slider("Minimum score (Early Bounce)", 0, 100, 40, 5)
+    eb_min = st.slider("Minimum score (Early Bounce)", 0, 100, 55, 5)
     eb_risk = st.number_input("Risk per Early Bounce trade (Rs)", 50, 100000, 500, 50)
     auto = st.checkbox("Auto refresh during market hours", True)
     show_why = st.checkbox("Show news and move reason", True)
@@ -1832,6 +1832,14 @@ def eb_score(sym, d, P, ctx):
     upx = (green / red) if red > 0 else (3.0 if green > 0 else 1.0)
     p_upvol = ramp(upx, [1.0, 1.5], [0, 12])
     clue_buyvol = upx >= 1.5
+    # (v2) No "Buying volume" tag when today's volume is below 0.8x of normal for this time of day
+    _cut = t.index[-1].time()
+    _st = pr[pr.index.time <= _cut].groupby("date").Volume.sum()
+    _typ = float(_st.mean()) if len(_st) else 0.0
+    _vx = float(t.Volume.sum() / _typ) if _typ > 0 else 0.0
+    low_vol = _typ > 0 and _vx < 0.8
+    if low_vol:
+        clue_buyvol = False
     if clue_buyvol:
         tags.append("Buying volume")
     sign = np.sign(np.diff(c, prepend=c[0]))
@@ -1926,10 +1934,19 @@ def eb_score(sym, d, P, ctx):
         E += 4.0
 
     total = A + B + C + Dp + E
+    if low_vol:  # weak evidence: volume under 0.8x of normal costs 15 points
+        total = max(0.0, total - 15.0)
+        tags.append("Low volume, weak evidence")
     if chg > 3:
         total = min(total, 35.0)  # already extended: it must not rank like an early bounce
     total = float(min(total, 100.0))
-    clues = int(clue_buyvol) + int(clue_obv) + int(clue_rv) + int(clue_del) + int(clue_deal)
+    # The 5 clues shown as a tick/cross checklist on each card. "X of 5" is the number of ticks.
+    checks = [("Higher lows", hl >= 1),
+              ("Reclaimed VWAP/20-avg", best_age is not None and best_age <= 6),
+              ("Buying volume (green candle volume above red)", bool(clue_buyvol)),
+              ("High delivery yesterday (above 20-day average)", bool(clue_del)),
+              ("Bulk/block deal buy", bool(clue_deal))]
+    clues = sum(1 for _, ok in checks if ok)
 
     # ---------------- trade plan
     entry = float(h[-3:].max()) * 1.001  # just above the high of the last 3 candles
@@ -1948,12 +1965,13 @@ def eb_score(sym, d, P, ctx):
     target = entry + 2 * risk
     qty = int(max(0, min(P["risk"] // risk, P["capital"] * P["lev"] // entry)))
     wide = (risk / entry * 100) > 2.0
+    tight = (risk / entry * 100) < 0.5
 
     if A >= 20 and B >= 15:
         label = "Early bounce"
     elif A >= 16:
         label = "Bounce shape"
-    elif B >= 18:
+    elif B >= 18 and not low_vol:
         label = "Buying volume"
     else:
         label = "Watchlist"
@@ -1962,7 +1980,7 @@ def eb_score(sym, d, P, ctx):
         "Score": round(total, 1), "Label": label,
         "Bounce": round(A, 1), "Volume": round(B, 1), "NotExt": round(C, 1), "Clues": round(Dp, 1), "Market": round(E, 1),
         "Entry": round(entry, 2), "Stop": round(stop, 2), "Target": round(target, 2), "Qty": qty,
-        "Risk/sh": round(risk, 2), "Wide": wide, "_last": t.index[-1],
+        "Risk/sh": round(risk, 2), "Wide": wide, "Tight": tight, "checks": checks, "_last": t.index[-1],
         "PrevClose": round(pc, 2), "PrevDate": prior_days[-1].strftime("%a %d %b"),
         "tags": tags, "nclues": clues, "data_note": data_note, "deliv_txt": deliv_txt or "",
         "UpVol": round(upx, 2), "Hl": hl,
@@ -2072,6 +2090,9 @@ Each stock gets up to **100 points** from 5-minute and daily data:
             or '<span class="sub">No bounce tags yet</span>'
         refp = '<span class="pill label">For reference only</span>' if ref_only else ""
         wide = '<div class="warn">Wide stop, reduce size</div>' if r.Wide else ""
+        if r.Tight:
+            wide += '<div class="warn">Very tight stop, may get hit by normal noise</div>'
+        checklist = "".join(f'<div class="sub">{"✅" if ok else "❌"} {nm}</div>' for nm, ok in r.checks)
         extra = f'<div class="sub">{_html.escape(r.deliv_txt)}</div>' if r.deliv_txt else ""
         note = f'<div class="sub">{_html.escape(r.data_note)}</div>' if r.data_note else ""
         # Built as one line with no blank lines or indents: Streamlit would show indented lines as code.
@@ -2086,6 +2107,7 @@ Each stock gets up to **100 points** from 5-minute and daily data:
             f'<div class="sub">Prev close: {r.PrevClose:.2f} ({r.PrevDate})</div>',
             f'<div>{tagh}</div>',
             f'<div class="sub"><b>Accumulation clues: {int(r.nclues)} of 5 present</b> (possible signs only, not proof)</div>',
+            checklist,
             extra, note,
             f'<div class="chips">{chips}</div>', why.get(r.Symbol, ""), '</div>'])
         with cols[idx % 3]:
