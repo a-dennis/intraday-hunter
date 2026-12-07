@@ -434,6 +434,9 @@ with st.sidebar:
     st.markdown("**BTST Scanner**")
     btst_min = st.slider("Minimum score (BTST)", 0, 100, 50, 5)
     brisk_amt = st.number_input("Risk per BTST trade (Rs)", 50, 100000, 500, 50)
+    st.markdown("**Early Bounce**")
+    eb_min = st.slider("Minimum score (Early Bounce)", 0, 100, 40, 5)
+    eb_risk = st.number_input("Risk per Early Bounce trade (Rs)", 50, 100000, 500, 50)
     auto = st.checkbox("Auto refresh during market hours", True)
     show_why = st.checkbox("Show news and move reason", True)
     every = st.selectbox("Refresh every", ["1 minute", "2 minutes"], index=1)
@@ -1570,11 +1573,556 @@ def btst_body():
         st.error(f"The BTST scan failed: {type(e).__name__}: {e}. Press Refresh BTST data in a minute. The Intraday tab is not affected.")
 
 
+# ============================================================ EARLY BOUNCE (third tab)
+# Finds stocks that have JUST started to bounce from a low or a pullback, with buying volume building up.
+# This is the opposite timing of the Intraday tab (which finds stocks that already broke out).
+# Uses the same 5-minute data as the Intraday tab (one shared download), plus free NSE daily files.
+import io
+import csv as _csv
+
+NSE_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+          "Chrome/120.0 Safari/537.36")
+NSE_ARCH = "https://nsearchives.nseindia.com"
+_NSE_LOCK = threading.Lock()
+_NSE_CACHE = {"deliv": None, "deliv_t": 0.0, "deals": {}, "deals_t": 0.0}  # filled on first use
+DEALS_FILE = "eb_deals_seen.csv"  # remembers deal reports we saw, so "last 3 trading days" can build up over time
+
+
+def _nse_get(url, timeout=8):
+    """One NSE file download with a timeout. Returns text or None (never raises)."""
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": NSE_UA, "Accept": "text/csv,*/*"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            if r.status != 200:
+                return None
+            return r.read().decode("utf-8", "ignore")
+    except Exception:
+        return None
+
+
+def _one_bhav(day):
+    """Delivery % of every EQ stock on one trading day. Returns {symbol: pct} or None (holiday / unreachable)."""
+    txt = _nse_get(f"{NSE_ARCH}/products/content/sec_bhavdata_full_{day.strftime('%d%m%Y')}.csv")
+    if not txt:
+        return None
+    out = {}
+    try:
+        rd = _csv.reader(io.StringIO(txt))
+        head = [h.strip().upper() for h in next(rd)]
+        i_s, i_ser, i_d = head.index("SYMBOL"), head.index("SERIES"), head.index("DELIV_PER")
+        for row in rd:
+            if len(row) <= max(i_s, i_ser, i_d):
+                continue
+            if row[i_ser].strip() not in ("EQ", "BE", "BZ"):
+                continue
+            try:
+                out[row[i_s].strip()] = float(row[i_d].strip())
+            except ValueError:
+                continue
+    except Exception:
+        return None
+    return out or None
+
+
+def get_delivery(upto_day):
+    """{date: {symbol: delivery %}} for roughly the last 21 trading days before `upto_day` (exclusive).
+    Cached for 4 hours. If NSE cannot be reached the result is empty and we retry after 10 minutes."""
+    with _NSE_LOCK:
+        c = _NSE_CACHE
+        age = _time.time() - c["deliv_t"]
+        if c["deliv"] is not None and age < (4 * 3600 if c["deliv"] else 600) and c.get("deliv_for") == upto_day:
+            return c["deliv"]
+    days, d = [], upto_day
+    while len(days) < 34:  # about 34 weekdays back covers 21 trading days with holidays
+        d = d - pd.Timedelta(days=1).to_pytimedelta()
+        if d.weekday() < 5:
+            days.append(d)
+    res = {}
+    try:
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            futs = {dd: ex.submit(_one_bhav, dd) for dd in days}
+            for dd, f in futs.items():
+                try:
+                    r = f.result(timeout=25)
+                except Exception:
+                    r = None
+                if r:
+                    res[dd] = r
+    except Exception:
+        res = {}
+    with _NSE_LOCK:
+        _NSE_CACHE.update(deliv=res, deliv_t=_time.time(), deliv_for=upto_day)
+    return res
+
+
+def _parse_deals(txt, kind):
+    rows = []
+    try:
+        rd = _csv.reader(io.StringIO(txt))
+        head = [h.strip().upper() for h in next(rd)]
+        i_d, i_s, i_b, i_q = head.index("DATE"), head.index("SYMBOL"), head.index("BUY/SELL"), head.index("QUANTITY TRADED")
+        for row in rd:
+            if len(row) <= max(i_d, i_s, i_b, i_q):
+                continue
+            try:
+                dt = datetime.strptime(row[i_d].strip().title(), "%d-%b-%Y").date()
+                rows.append((dt.isoformat(), row[i_s].strip(), row[i_b].strip().upper(), float(row[i_q].replace(",", "")), kind))
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return rows
+
+
+def get_deals():
+    """Bulk and block deal reports. NSE only publishes the latest day as a file, so we read it, save it,
+    and keep the last few days we have seen. Returns {symbol: {"block": (date, net_buy_qty), "bulk": (...)}}
+    plus a flag telling whether NSE could be reached at all. Cached for 30 minutes."""
+    with _NSE_LOCK:
+        c = _NSE_CACHE
+        if c["deals"] and _time.time() - c["deals_t"] < 1800:
+            return c["deals"]
+    rows, ok = [], False
+    for nm, kind in (("bulk.csv", "bulk"), ("block.csv", "block")):
+        txt = _nse_get(f"{NSE_ARCH}/content/equities/{nm}")
+        if txt is not None:
+            ok = True
+            rows += _parse_deals(txt, kind)
+    seen = []
+    try:  # older reports we saved earlier (may be gone if the app restarted, that is fine)
+        if os.path.exists(DEALS_FILE):
+            with open(DEALS_FILE, newline="") as f:
+                for r in _csv.reader(f):
+                    if len(r) == 5:
+                        seen.append((r[0], r[1], r[2], float(r[3]), r[4]))
+    except Exception:
+        seen = []
+    allr = list({x for x in seen + rows})
+    cutoff = (now_ist().date() - pd.Timedelta(days=8).to_pytimedelta()).isoformat()
+    allr = [x for x in allr if x[0] >= cutoff]
+    if rows:
+        try:
+            with open(DEALS_FILE, "w", newline="") as f:
+                w = _csv.writer(f)
+                for x in allr:
+                    w.writerow(x)
+        except Exception:
+            pass
+    out = {"_ok": ok or bool(allr), "_dates": sorted({x[0] for x in allr})}
+    # keep only the last 3 trading days we know of
+    keep = set(out["_dates"][-3:])
+    agg = {}
+    for dt, sym, bs, q, kind in allr:
+        if dt not in keep:
+            continue
+        a = agg.setdefault((sym, kind, dt), 0.0)
+        agg[(sym, kind, dt)] = a + (q if bs.startswith("B") else -q)
+    for (sym, kind, dt), net in agg.items():
+        if net > 0:  # net buying in that report, not just one BUY line among many SELL lines
+            cur = out.setdefault(sym, {}).get(kind)
+            if cur is None or dt > cur[0]:
+                out[sym][kind] = (dt, net)
+    with _NSE_LOCK:
+        _NSE_CACHE.update(deals=out, deals_t=_time.time())
+    return out
+
+
+def _rsi(close, n=14):
+    """Wilder RSI on a price series."""
+    dlt = close.diff()
+    up = dlt.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
+    dn = (-dlt.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
+    rs = up / dn.replace(0, np.nan)
+    return (100 - 100 / (1 + rs)).fillna(50)
+
+
+def _pivot_lows(low, k=2):
+    """Index of every confirmed swing low (lower than k candles on each side)."""
+    out = []
+    for i in range(k, len(low) - k):
+        if low[i] < min(low[i - k:i]) and low[i] <= min(low[i + 1:i + 1 + k]):
+            out.append(i)
+    return out
+
+
+def eb_score(sym, d, P, ctx):
+    """Score one stock 0-100 for the Early Bounce setup. Returns a dict (same column names the other tabs use,
+    so the shared news box and the journal work), or None if the stock does not pass the filter / has too little data."""
+    d = d.copy()
+    d["date"] = d.index.date
+    days = sorted(d["date"].unique())
+    if len(days) < 6:
+        return None
+    D = days[-1]
+    prior_days = days[-21:-1]
+    t = d[d["date"] == D]
+    pr = d[d["date"].isin(prior_days)]
+    if len(t) < 6 or pr.empty:
+        return None
+    prev = pr[pr["date"] == prior_days[-1]]
+    pc = float(prev.Close.iloc[-1])
+    ltp = float(t.Close.iloc[-1])
+    if pc <= 0 or ltp <= 0:
+        return None
+    # Same liquidity filter as the Intraday tab: price range and average daily volume
+    avg_vol = float(pr.groupby("date").Volume.sum().mean())
+    if not (P["pmin"] <= ltp <= P["pmax"]) or avg_vol < P["min_vol"]:
+        return None
+
+    n = len(t)
+    o, h, l, c, v = (t[x].to_numpy(float) for x in ("Open", "High", "Low", "Close", "Volume"))
+    chg = (ltp / pc - 1) * 100
+    tags = []
+
+    # ---------------- A. Bounce shape (30)
+    dclose = d.groupby("date").Close.last()
+    drop = 0.0
+    if len(dclose) >= 6:  # fall over the last 3 to 5 sessions, measured up to yesterday
+        drop = min((dclose.iloc[-2] / dclose.iloc[-5] - 1) * 100, (dclose.iloc[-2] / dclose.iloc[-6] - 1) * 100)
+    p_fall_days = ramp(-drop, [0.5, 3.0], [0, 8])
+    il = int(np.argmin(l))
+    morning_drop = (h[:il + 1].max() - l[il]) / h[:il + 1].max() * 100 if il > 0 else 0.0
+    p_fall_day = ramp(morning_drop, [0.3, 1.0], [0, 8]) if il <= n - 4 else 0.0  # the low must be a few candles old
+    p_pull = max(p_fall_days, p_fall_day)
+
+    piv = _pivot_lows(l, 2)
+    hl = 0  # number of consecutive rising swing lows at the end
+    for k in range(len(piv) - 1, 0, -1):
+        if l[piv[k]] > l[piv[k - 1]]:
+            hl += 1
+        else:
+            break
+    p_hl = 10.0 if hl >= 2 else (5.0 if hl == 1 else 0.0)
+    if hl >= 1:
+        tags.append("Higher lows")
+
+    typ = (t.High + t.Low + t.Close) / 3
+    cumv = t.Volume.cumsum().replace(0, np.nan)
+    vwap_s = ((typ * t.Volume).cumsum() / cumv).ffill()
+    sma_all = d.Close.rolling(20).mean()
+    sma_s = sma_all.iloc[-n:]
+    best_age, best_name = None, None
+    for nm, line in (("Reclaimed VWAP", vwap_s.to_numpy(float)), ("Above 20-avg", sma_s.to_numpy(float))):
+        if np.isnan(line[-1]) or c[-1] <= line[-1]:
+            continue
+        below = [i for i in range(n) if not np.isnan(line[i]) and c[i] <= line[i]]
+        if not below:
+            continue
+        age = n - 1 - below[-1]
+        if best_age is None or age < best_age:
+            best_age, best_name = age, nm
+    p_reclaim = 0.0
+    if best_age is not None and best_age <= 6:
+        p_reclaim = 6.0 if best_age <= 3 else 4.0
+        tags.append(best_name)
+    rsi = _rsi(d.Close).to_numpy(float)
+    r_now, r_2 = rsi[-1], rsi[-3]
+    r_min = float(np.min(rsi[-12:]))
+    p_rsi = 6.0 if (r_min < 45 and r_now > r_2 + 0.5) else (3.0 if (r_now > r_2 + 0.5 and r_now < 50) else 0.0)
+    if p_rsi >= 6:
+        tags.append("RSI turning up")
+    # the pullback part is worth 8 of the 30 and shapes the label; higher lows 10, reclaim 6, RSI 6
+    A = p_pull + p_hl + p_reclaim + p_rsi
+
+    # ---------------- B. Volume accumulation (30)
+    w = int(min(24, n))
+    ww = slice(n - w, n)
+    green = float(v[ww][c[ww] > o[ww]].sum())
+    red = float(v[ww][c[ww] < o[ww]].sum())
+    upx = (green / red) if red > 0 else (3.0 if green > 0 else 1.0)
+    p_upvol = ramp(upx, [1.0, 1.5], [0, 12])
+    clue_buyvol = upx >= 1.5
+    if clue_buyvol:
+        tags.append("Buying volume")
+    sign = np.sign(np.diff(c, prepend=c[0]))
+    obv = np.cumsum(sign * v)
+    rng_ = np.where(h - l > 0, h - l, np.nan)
+    ad = np.nancumsum(np.where(np.isnan(rng_), 0, ((c - l) - (h - c)) / rng_ * v))
+    price_move = (c[-1] / c[n - w] - 1) * 100
+    obv_up = (obv[-1] > obv[n - w]) and (np.polyfit(np.arange(w), obv[ww], 1)[0] > 0)
+    ad_up = (ad[-1] > ad[n - w]) and (np.polyfit(np.arange(w), ad[ww], 1)[0] > 0)
+    clue_obv = bool(obv_up or ad_up)
+    if clue_obv and price_move < 1.0:
+        p_obv, clue_obv = 9.0, True
+        tags.append("OBV rising, price flat")
+    elif clue_obv:
+        p_obv = 4.0
+        tags.append("OBV rising")
+    else:
+        p_obv = 0.0
+    cut = t.index[-1].time()
+    same_time = pr[pr.index.time <= cut].groupby("date").Volume.sum()
+    typical = float(same_time.mean()) if len(same_time) else 0.0
+    vx = float(t.Volume.sum() / typical) if typical > 0 else 0.0
+    p_rv = ramp(vx, [0.8, 1.5], [0, 9])
+    clue_rv = vx >= 1.5
+    if clue_rv:
+        tags.append("Volume above normal")
+    B = p_upvol + p_obv + p_rv
+
+    # ---------------- C. Not extended (15): 8 for the move today, 7 for being near support
+    if chg > 3:
+        p_chg = 0.0
+    elif chg > 2:
+        p_chg = ramp(chg, [2, 3], [8, 0])
+    elif chg >= 0:
+        p_chg = 8.0
+    else:
+        p_chg = ramp(chg, [-3, -1, 0], [2, 6, 8])  # a small dip is fine, a big fall is not a bounce yet
+    support = min(float(l.min()), float(prev.Low.min()))  # day low or yesterday's low, whichever is lower
+    dist = (ltp - float(l.min())) / ltp * 100
+    dist_sup = (ltp - support) / ltp * 100
+    near = min(dist, dist_sup)
+    p_sup = ramp(near, [1, 2, 3], [7, 5, 0])
+    C = p_chg + p_sup
+
+    # ---------------- D. Smart-money clues from published NSE data (15). Skipped silently if NSE is unreachable.
+    deliv_txt = None
+    p_del = 0.0
+    clue_del = False
+    dv = ctx.get("deliv") or {}
+    if dv:
+        ds = sorted(dd for dd in dv if dd < D)
+        series = [(dd, dv[dd][sym]) for dd in ds if sym in dv[dd]]
+        if len(series) >= 8:
+            lastd, lastv = series[-1]
+            avg20 = float(np.mean([x[1] for x in series[-21:-1]])) if len(series) > 1 else lastv
+            ratio = lastv / avg20 if avg20 > 0 else 0
+            if ratio > 1.0:
+                p_del = ramp(ratio, [1.0, 1.3], [3, 6])
+                clue_del = True
+                tags.append("High delivery yesterday")
+            deliv_txt = f"Delivery {lastv:.0f}% on {lastd.strftime('%d %b')} (20-day avg {avg20:.0f}%)"
+    dl = ctx.get("deals") or {}
+    p_deal = 0.0
+    clue_deal = False
+    deal_txt = None
+    if dl.get("_ok"):
+        e = dl.get(sym) or {}
+        if "block" in e:
+            p_deal, clue_deal = 9.0, True
+            tags.append(f"Block deal buy ({datetime.fromisoformat(e['block'][0]).strftime('%d %b')})")
+        elif "bulk" in e:
+            p_deal, clue_deal = 5.0, True
+            tags.append(f"Bulk deal buy ({datetime.fromisoformat(e['bulk'][0]).strftime('%d %b')})")
+    Dp = p_del + p_deal
+    miss = []
+    if deliv_txt is None:
+        miss.append("Delivery")
+    if not dl.get("_ok"):
+        miss.append("deal")
+    data_note = ""
+    if len(miss) == 2:
+        data_note = "Delivery/deal data unavailable"
+    elif miss:
+        data_note = f"{miss[0]} data unavailable"
+
+    # ---------------- E. Market support (10)
+    nchg, nabove = ctx.get("nifty_chg"), ctx.get("nifty_above")
+    E = 0.0
+    if nchg is not None:
+        E += 6.0 if nchg >= -0.2 else ramp(nchg, [-1, -0.2], [0, 6])
+    if nabove:
+        E += 4.0
+
+    total = A + B + C + Dp + E
+    if chg > 3:
+        total = min(total, 35.0)  # already extended: it must not rank like an early bounce
+    total = float(min(total, 100.0))
+    clues = int(clue_buyvol) + int(clue_obv) + int(clue_rv) + int(clue_del) + int(clue_deal)
+
+    # ---------------- trade plan
+    entry = float(h[-3:].max()) * 1.001  # just above the high of the last 3 candles
+    entry = max(entry, ltp) if ltp > entry else entry
+    if piv and hl >= 1:
+        sw = float(l[piv[-1]])  # the latest higher low
+    elif piv:
+        sw = float(l[piv[-1]])
+    else:
+        sw = float(l[-12:].min())
+    stop = sw * 0.999
+    if stop >= entry:
+        stop = float(l[-6:].min()) * 0.999
+    risk = max(entry - stop, entry * 0.003)
+    stop = entry - risk
+    target = entry + 2 * risk
+    qty = int(max(0, min(P["risk"] // risk, P["capital"] * P["lev"] // entry)))
+    wide = (risk / entry * 100) > 2.0
+
+    if A >= 20 and B >= 15:
+        label = "Early bounce"
+    elif A >= 16:
+        label = "Bounce shape"
+    elif B >= 18:
+        label = "Buying volume"
+    else:
+        label = "Watchlist"
+    return {
+        "Symbol": sym, "Side": "LONG", "LTP": round(ltp, 2), "Chg %": round(chg, 2), "VolX": round(vx, 2),
+        "Score": round(total, 1), "Label": label,
+        "Bounce": round(A, 1), "Volume": round(B, 1), "NotExt": round(C, 1), "Clues": round(Dp, 1), "Market": round(E, 1),
+        "Entry": round(entry, 2), "Stop": round(stop, 2), "Target": round(target, 2), "Qty": qty,
+        "Risk/sh": round(risk, 2), "Wide": wide, "_last": t.index[-1],
+        "PrevClose": round(pc, 2), "PrevDate": prior_days[-1].strftime("%a %d %b"),
+        "tags": tags, "nclues": clues, "data_note": data_note, "deliv_txt": deliv_txt or "",
+        "UpVol": round(upx, 2), "Hl": hl,
+    }
+
+
+def eb_body():
+    """The whole Early Bounce tab. Wrapped so a failure shows a message and never breaks the other tabs."""
+    st.markdown('<div class="note">Early Bounce looks for stocks that have <b>just started</b> to turn up from a low, '
+                'before they become big moves. Stocks already up more than 3% today score low here.</div>', unsafe_allow_html=True)
+    with st.expander("ℹ️ How Early Bounce works", expanded=False):
+        st.markdown("""
+Each stock gets up to **100 points** from 5-minute and daily data:
+- **Bounce shape (30):** it fell in the last 3 to 5 days or dropped earlier today (8), made higher lows on the 5-minute chart (10, full points for 2 or more), just moved back above VWAP or the 20-candle average in the last 6 candles (6), and RSI(14) is turning up from below 45 (6).
+- **Volume build-up (30):** volume on green candles is higher than on red candles over the last 12 to 24 candles (12, full points at 1.5x or more), On-Balance Volume or the Accumulation/Distribution line is rising while price is flat (9), and today's volume is above normal for this time of day (9, full points at 1.5x).
+- **Not extended (15):** up 0% to 2% today gets full points (8), fewer from 2% to 3%, none above 3%. Price within 2% of today's low or yesterday's low (7).
+- **Smart-money clues (15):** yesterday's delivery % above its 20-day average (up to 6), and a bulk or block deal where buyers outweighed sellers in the last 3 trading days we know of (bulk 5, block 9). If NSE cannot be reached these parts are skipped and the card says so.
+- **Market support (10):** Nifty 50 flat or up today (6) and above its 20-day average (4). A red banner shows if Nifty is down more than 1%.
+
+**Trade plan:** entry just above the high of the last 3 candles, stop just below the latest higher low, target 2 times the risk. If the stop is more than 2% from the entry you will see "Wide stop, reduce size".
+
+**Best used between 9:45 AM and 2:30 PM IST.**
+""")
+        st.markdown("**These are clues, not proof. FII/DII and big-player buying cannot be seen live. Bulk and block deals are published after market hours, "
+                    "and delivery data is from the previous day. A bounce can fail, so always use the stop-loss.**")
+
+    n_ = now_ist()
+    if not (n_.weekday() < 5 and dtime(9, 45) <= n_.time() <= dtime(14, 30)):
+        st.markdown('<div class="note">Outside the best time (9:45 AM to 2:30 PM IST on market days). '
+                    'You are looking at the last session as a review. Early Bounce needs live candles to be useful.</div>',
+                    unsafe_allow_html=True)
+
+    with st.spinner("Getting prices (first load takes a little while)..."):
+        try:
+            data = fetch(symbols)
+        except Exception as e:
+            data = {}
+            st.error(f"Could not get prices: {e}")
+    if not data:
+        st.warning("No price data came back from Yahoo Finance. Press Refresh now in a minute.")
+        return
+    last_day = max(d.index[-1] for d in data.values()).date()
+
+    # NSE files and Nifty. Every part is optional: if it fails we carry on without it.
+    ctx = {}
+    try:
+        ctx["deliv"] = get_delivery(last_day)
+    except Exception:
+        ctx["deliv"] = {}
+    try:
+        ctx["deals"] = get_deals()
+    except Exception:
+        ctx["deals"] = {}
+    try:
+        nf = fetch_nifty()
+        nc = nf.Close.to_numpy(float)
+        ctx["nifty_chg"] = float((nc[-1] / nc[-2] - 1) * 100)
+        ctx["nifty_above"] = bool(nc[-1] > float(np.mean(nc[-20:])))
+    except Exception:
+        ctx["nifty_chg"], ctx["nifty_above"] = None, False
+    if ctx["nifty_chg"] is not None and ctx["nifty_chg"] < -1:
+        st.markdown(f'<div class="warn">Warning: Nifty 50 is down {ctx["nifty_chg"]:.1f}% today. Bounces fail more often on a falling market.</div>',
+                    unsafe_allow_html=True)
+
+    rows, skipped = [], []
+    for sym, d in data.items():
+        try:
+            r = eb_score(sym, d, P, ctx)
+            if r:
+                rows.append(r)
+            else:
+                skipped.append(sym)
+        except Exception:
+            skipped.append(sym)  # a bad stock is skipped, the scan continues
+    df = pd.DataFrame(rows)
+    if len(df):
+        df = df.sort_values("Score", ascending=False).reset_index(drop=True)
+
+    good_n = int((df.Score >= eb_min).sum()) if len(df) else 0
+    c = st.columns(4)
+    for col, val, lab in zip(c, [len(data), len(df), good_n, now_ist().strftime("%H:%M:%S")],
+                             ["Stocks scanned", "Passed basic filter", f"Score {eb_min}+", "Last updated (IST)"]):
+        col.markdown(f'<div class="kpi"><b>{val}</b><span>{lab.upper()}</span></div>', unsafe_allow_html=True)
+    if ps_on:
+        st.markdown(f"**Price screen ON: Rs {ps_min:,.0f} to Rs {ps_max:,.0f}**")
+
+    if not len(df):
+        st.info("No stock passed the basic filter. Try lowering the volume filter or widening the price range." if not ps_on
+                else "No stocks match this price range. Try a higher maximum price.")
+        return
+    good = df[df.Score >= eb_min].head(10)
+    ref_only = False
+    if len(good):
+        top = good
+    else:
+        top = df.head(3)
+        ref_only = True
+        st.markdown('<div class="warn">Nothing reached your minimum score. Showing the top 3 <b>for reference only</b>.</div>',
+                    unsafe_allow_html=True)
+    why = why_map(top, data, "intraday")
+    cols = st.columns(3)
+    for idx, (_, r) in enumerate(top.iterrows()):
+        chips = "".join(f"<span>{nm} {v:.0f}/{mx}</span>" for nm, v, mx in
+                        [("Bounce", r.Bounce, 30), ("Volume", r.Volume, 30), ("Not extended", r.NotExt, 15),
+                         ("Delivery/deals", r.Clues, 15), ("Market", r.Market, 10)])
+        tagh = "".join(f'<span class="pill label" style="margin:2px 4px 2px 0">{_html.escape(tg)}</span>' for tg in r.tags) \
+            or '<span class="sub">No bounce tags yet</span>'
+        refp = '<span class="pill label">For reference only</span>' if ref_only else ""
+        wide = '<div class="warn">Wide stop, reduce size</div>' if r.Wide else ""
+        extra = f'<div class="sub">{_html.escape(r.deliv_txt)}</div>' if r.deliv_txt else ""
+        note = f'<div class="sub">{_html.escape(r.data_note)}</div>' if r.data_note else ""
+        # Built as one line with no blank lines or indents: Streamlit would show indented lines as code.
+        html = "".join([
+            f'<div class="pick long"><h3>#{idx + 1} {r.Symbol}<span class="pill score">{r.Score:.0f}/100</span>{refp}</h3>',
+            f'<div class="bar"><i style="width:{min(r.Score, 100):.0f}%"></i></div>',
+            f'<div class="sub"><span class="pill label" style="margin-left:0">{r.Label}</span></div>',
+            f'<div class="grid"><div>Price<b>{r.LTP:.2f}</b></div><div>Change<b>{r["Chg %"]:+.2f}%</b></div><div>Volume<b>{r.VolX:.1f}x</b></div>',
+            f'<div>Entry<b>{r.Entry:.2f}</b></div><div>Stop<b>{r.Stop:.2f}</b></div><div>Target<b>{r.Target:.2f}</b></div></div>',
+            f'<div class="sub">Shares for Rs {eb_risk:,} risk: <b>{int(r.Qty)}</b> (risk Rs {r["Risk/sh"]:.2f} per share, reward 2x)</div>',
+            wide,
+            f'<div class="sub">Prev close: {r.PrevClose:.2f} ({r.PrevDate})</div>',
+            f'<div>{tagh}</div>',
+            f'<div class="sub"><b>Accumulation clues: {int(r.nclues)} of 5 present</b> (possible signs only, not proof)</div>',
+            extra, note,
+            f'<div class="chips">{chips}</div>', why.get(r.Symbol, ""), '</div>'])
+        with cols[idx % 3]:
+            st.markdown(html, unsafe_allow_html=True)
+            if st.button("Paper trade this", key=f"eb_{r.Symbol}_{idx}"):
+                j = st.session_state.journal
+                if len(j[(j.symbol == r.Symbol) & (j.status == "OPEN")]):
+                    st.warning("Already open.")
+                elif int(r.Qty) < 1:
+                    st.warning("Quantity is 0 with your risk and capital settings.")
+                else:
+                    add_trade(r.to_dict(), "Early Bounce", "")
+                    st.success("Saved with setup Early Bounce. See Intraday tab, Paper trades.")
+    st.caption("Score is for ranking only. It is not a chance of winning. If price is already above the entry level, entry is the current price.")
+    with st.expander("All scores"):
+        show = ["Symbol", "Score", "Label", "LTP", "Chg %", "VolX", "Bounce", "Volume", "NotExt", "Clues", "Market", "nclues"]
+        st.dataframe(df[show].rename(columns={"nclues": "Clues present"}), hide_index=True, width="stretch")
+        if skipped:
+            st.write(f"Skipped (filter or missing data): {', '.join(skipped)}")
+    why_notes()
+
+
+def eb_safe():
+    try:
+        eb_body()
+    except Exception as e:
+        st.error(f"The Early Bounce scan failed: {type(e).__name__}: {e}. Press Refresh now in a minute. The other tabs are not affected.")
+
+
+
 # Two main tabs. Intraday re-runs by itself during market hours; BTST refreshes with its button.
 # Auto refresh: during market hours the intraday body re-runs by itself every 1 or 2 minutes.
 _run_every = ("60s" if every.startswith("1") else "120s") if (auto and market_open()) else None
-main_tabs = st.tabs(["🎯 Intraday", "🌙 BTST Scanner"])
+main_tabs = st.tabs(["🎯 Intraday", "🌙 BTST Scanner", "🌱 Early Bounce"])
 with main_tabs[0]:
     st.fragment(run_every=_run_every)(body)()
 with main_tabs[1]:
     st.fragment(btst_body)()
+with main_tabs[2]:
+    st.fragment(run_every=_run_every)(eb_safe)()
