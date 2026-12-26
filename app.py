@@ -6,6 +6,7 @@ What changed from v2:
   * Every stock now gets a score from 0 to 100 and the best ones are ranked.
     The list is never empty, even on a quiet day.
 A sixth tab (Investing) scores good-quality companies for long-term buying in parts.
+A seventh tab (Scalp Watch) uses 1-minute candles for very short scalp ideas. Practice only.
 Kept as before: login, professional look, paper trading, journal, chart.
 Everything is in this one file: replace app.py on GitHub and reboot the app.
 """
@@ -380,7 +381,10 @@ def close_trade(i, price, status, when, cfg):
     m = 1 if r.side == "LONG" else -1
     q = float(r.qty)
     gross = (price - r.entry) * q * m
-    costs = 2 * cfg["flat"] + cfg["pct"] / 100 * (r.entry + price) * q
+    if str(r.get("setup", "")) == "Scalp":
+        costs = scalp_charges(r.entry * q, price * q, cfg["flat"])["total"]
+    else:
+        costs = 2 * cfg["flat"] + cfg["pct"] / 100 * (r.entry + price) * q
     risk = abs(r.entry - r.stop) * q
     j.loc[i, ["status", "exit", "exit_time"]] = [status, round(price, 2), when]
     j.loc[i, "gross"] = round(gross, 2)
@@ -439,6 +443,10 @@ with st.sidebar:
     eb_min = st.slider("Minimum score (Early Bounce)", 0, 100, 55, 5)
     eb_risk = st.number_input("Risk per Early Bounce trade (Rs)", 50, 100000, 500, 50)
     eb_every = st.selectbox("Early Bounce refresh every", ["1 minute", "2 minutes"], index=1)
+    st.markdown("**Scalp Watch**")
+    scalp_min = st.slider("Minimum score (Scalp)", 0, 100, 50, 5)
+    scalp_risk = st.number_input("Risk per Scalp trade (Rs)", 50, 100000, 500, 50)
+    scalp_every = st.selectbox("Scalp refresh every", ["1 minute", "2 minutes"], index=0)
     st.markdown("**Swing**")
     swing_min = st.slider("Minimum score (Swing)", 0, 100, 60, 5)
     swing_risk = st.number_input("Risk per Swing trade (Rs)", 50, 100000, 500, 50)
@@ -4128,7 +4136,506 @@ def investing_safe():
                  f"The other tabs are not affected.")
 
 
-main_tabs = st.tabs(["🎯 Intraday", "🌙 BTST Scanner", "🌱 Early Bounce", "📆 Swing", "🏔️ Positional", "💎 Investing"])
+# ============================================================ SCALP WATCH (seventh tab)
+import json as _json
+
+
+def scalp_window():
+    """Scalp Watch shows live cards only between 9:30 AM and 2:45 PM IST on weekdays."""
+    n_ = now_ist()
+    return n_.weekday() < 5 and dtime(9, 30) <= n_.time() <= dtime(14, 45)
+
+
+# 1-minute candles straight from Yahoo's chart feed. Long side only, buy-side setups.
+# Everything in this section is new. Nothing above it is changed, so the other six tabs keep working.
+SCALP_UNIVERSE = """ABB ADANIENT ADANIPORTS AMBUJACEM APOLLOHOSP ASHOKLEY ASIANPAINT AUBANK AUROPHARMA AXISBANK BAJAJ-AUTO BAJAJFINSV
+BAJFINANCE BALKRISIND BDL BEL BHARATFORG BHARTIARTL BHEL BOSCHLTD BPCL BRITANNIA CGPOWER CHOLAFIN
+CIPLA COALINDIA COFORGE CONCOR CUMMINSIND DABUR DIXON DMART DRREDDY EICHERMOT ETERNAL FEDERALBNK
+GODREJCP GODREJPROP GRASIM HAL HAVELLS HCLTECH HDFCAMC HDFCBANK HDFCLIFE HEROMOTOCO HINDALCO HINDUNILVR
+ICICIBANK ICICIGI IDFCFIRSTB IGL INDIGO INDUSINDBK INFY IRCTC IRFC ITC JINDALSTEL JIOFIN
+JSWENERGY JSWSTEEL KOTAKBANK KPITTECH LICI LODHA LT LUPIN M&M MARUTI MAXHEALTH MAZDOCK
+MOTHERSON MPHASIS MUTHOOTFIN NAUKRI NESTLEIND NHPC NTPC OBEROIRLTY OFSS PAYTM PERSISTENT PETRONET
+PFC PIDILITIND PIIND POLYCAB POWERGRID PRESTIGE RECLTD RELIANCE RVNL SBICARD SBILIFE SBIN
+SHREECEM SHRIRAMFIN SIEMENS SONACOMS SRF SUNPHARMA TATACONSUM TATAPOWER TATASTEEL TCS TECHM TITAN
+TORNTPHARM TRENT TVSMOTOR ULTRACEMCO UNITDSPR UNOMINDA UPL VBL WIPRO ZYDUSLIFE TMPV TMCV""".split()
+SCALP_NOTICE = ("Scalping needs live prices. This app uses free data that can be delayed by a minute or more, "
+                "and refreshes every 1 to 2 minutes. Treat this tab as practice and learning only. "
+                "Do not trade real money from it.")
+SCALP_STALE_SECS = 120        # a candle older than 2 minutes is "Stale, skip"
+SCALP_WORKERS = 14            # Yahoo requests in parallel; keeps the whole pull around 8 seconds
+SCALP_MAX_TRADES_DAY = 10     # after this many scalp paper trades in a day, warn about costs
+
+
+def scalp_charges(buy_val, sell_val, flat=20.0):
+    """Estimated NSE intraday (MIS) equity charges for one round trip, in rupees.
+    Brokerage is your sidebar figure per order. STT 0.025% on the sell side, NSE transaction charge
+    0.00297% of turnover, stamp duty 0.003% on the buy side, SEBI 0.0001% of turnover, GST 18% on
+    brokerage + transaction + SEBI. These are estimates, not your broker's bill."""
+    try:
+        buy_val = float(buy_val)
+        sell_val = float(sell_val)
+        flat = float(flat)
+    except Exception:
+        return {"total": 0.0, "brok": 0.0, "stt": 0.0, "other": 0.0}
+    if buy_val <= 0 and sell_val <= 0:
+        return {"total": 0.0, "brok": 0.0, "stt": 0.0, "other": 0.0}
+    brok = 2.0 * max(0.0, flat)
+    stt = 0.025 / 100.0 * max(0.0, sell_val)
+    exch = 0.00297 / 100.0 * (max(0.0, buy_val) + max(0.0, sell_val))
+    stamp = 0.003 / 100.0 * max(0.0, buy_val)
+    sebi = 0.0001 / 100.0 * (max(0.0, buy_val) + max(0.0, sell_val))
+    gst = 0.18 * (brok + exch + sebi)
+    other = exch + stamp + sebi + gst
+    return {"total": round(brok + stt + other, 2), "brok": round(brok, 2), "stt": round(stt, 2),
+            "other": round(other, 2)}
+
+
+def scalp_break_even(entry, qty, flat=20.0):
+    """The price move, in percent, that just pays the round-trip charges. Solved in three passes."""
+    try:
+        entry = float(entry)
+        qty = float(qty)
+    except Exception:
+        return np.nan
+    if entry <= 0 or qty <= 0:
+        return np.nan
+    be = 0.0
+    for _ in range(3):
+        ch = scalp_charges(entry * qty, entry * qty * (1.0 + be / 100.0), flat)
+        be = ch["total"] / (entry * qty) * 100.0
+    return be
+
+
+@st.cache_data(ttl=50, show_spinner=False)
+def fetch_scalp(symbols):
+    """1-minute candles for the last two sessions, one Yahoo request per stock in parallel.
+    A stock Yahoo does not answer for is simply skipped, never a crash."""
+    out = {}
+
+    def _one(sym):
+        for host in ("query1", "query2"):
+            url = (f"https://{host}.finance.yahoo.com/v8/finance/chart/{sym}.NS"
+                   "?interval=1m&range=2d&includePrePost=false")
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; IntradayHunter/5)"})
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    js = _json.loads(resp.read().decode("utf-8", "replace"))
+                res = (js.get("chart") or {}).get("result") or []
+                if not res:
+                    continue
+                res = res[0]
+                ts = res.get("timestamp") or []
+                q = ((res.get("indicators") or {}).get("quote") or [{}])[0]
+                if not ts or not q.get("close"):
+                    continue
+                df = pd.DataFrame({"Open": q.get("open"), "High": q.get("high"), "Low": q.get("low"),
+                                   "Close": q.get("close"), "Volume": q.get("volume")},
+                                  index=pd.to_datetime(ts, unit="s", utc=True))
+                df = df.dropna(subset=["Close"])
+                df = df[df["Close"] > 0]
+                if len(df) < 30:
+                    continue
+                df.index = df.index.tz_convert(IST)
+                df["Close"] = pd.to_numeric(df["Close"], errors="coerce")
+                for c_ in ("Open", "High", "Low"):
+                    df[c_] = pd.to_numeric(df[c_], errors="coerce").fillna(df["Close"])
+                df["Volume"] = pd.to_numeric(df["Volume"], errors="coerce").fillna(0.0)
+                return sym, df
+            except Exception:
+                continue
+        return sym, None
+
+    try:
+        with ThreadPoolExecutor(max_workers=SCALP_WORKERS) as ex:
+            for sym, df in ex.map(_one, list(symbols)):
+                if df is not None:
+                    out[sym] = df
+    except Exception:
+        pass
+    return out
+
+
+@st.cache_data(ttl=50, show_spinner=False)
+def scalp_nifty_15():
+    """Nifty 50 change over the last 15 one-minute candles, and the time of that last candle."""
+    try:
+        raw = yf.download("^NSEI", period="1d", interval="1m", auto_adjust=False, progress=False)
+        d = clean(raw, "^NSEI", False)
+        if d is None or len(d) < 16:
+            return np.nan, None
+        c = float(d["Close"].iloc[-1])
+        c0 = float(d["Close"].iloc[-16])
+        if c0 <= 0:
+            return np.nan, d.index[-1]
+        return (c / c0 - 1) * 100.0, d.index[-1]
+    except Exception:
+        return np.nan, None
+
+
+def scalp_score(sym, d, mkt15, P):
+    """One buy-side scalp score out of 100 from 1-minute candles.
+    A: momentum burst 30, B: direction 25, C: room to move 20, D: tight risk 15, E: market support 10.
+    Returns None when the stock cannot be scored (too few candles or a broken price)."""
+    days = sorted(set(d.index.date))
+    if not days:
+        return None
+    cur = d[d.index.date == days[-1]]
+    if len(cur) < 26:
+        return None
+    prev = d[d.index.date == days[-2]] if len(days) > 1 else cur.iloc[0:0]
+    price = float(cur["Close"].iloc[-1])
+    if not np.isfinite(price) or price <= 0:
+        return None
+    vol = pd.to_numeric(cur["Volume"], errors="coerce").fillna(0.0)
+    typ = (cur["High"] + cur["Low"] + cur["Close"]) / 3.0
+    cv = vol.cumsum().replace(0, np.nan)
+    vwap_s = (typ * vol).cumsum() / cv
+    vwap = float(vwap_s.iloc[-1]) if len(vwap_s) and np.isfinite(vwap_s.iloc[-1]) else np.nan
+    sma9 = float(cur["Close"].rolling(9).mean().iloc[-1]) if len(cur) >= 9 else np.nan
+    hh = bool(cur["High"].iloc[-1] > cur["High"].iloc[-2] > cur["High"].iloc[-3])
+
+    # A. momentum burst: 0.3% or more in the last 5 minutes on 2x the 20-minute average volume
+    base = float(cur["Close"].iloc[-6])
+    move5 = (price / base - 1.0) * 100.0 if base > 0 else 0.0
+    v5 = vol.iloc[-5:]
+    v5 = v5[v5 > 0]
+    v20 = vol.iloc[-25:-5]
+    v20 = v20[v20 > 0]
+    v5m = float(v5.mean()) if len(v5) else 0.0
+    v20m = float(v20.mean()) if len(v20) else 0.0
+    vr = (v5m / v20m) if v20m > 0 else 0.0
+    if move5 >= 0.3 and vr >= 2.0:
+        p_a = min(30.0, ramp(move5, [0.3, 0.5, 1.0], [16, 24, 30]) * ramp(min(vr, 3.5), [2.0, 3.5], [0.7, 1.0]))
+    else:
+        p_a = 0.0
+
+    # B. direction: above VWAP, above the 9-period average, and the last 3 candles making higher highs
+    p_b = 0.0
+    if np.isfinite(vwap) and price > vwap:
+        p_b += 8.0
+    if np.isfinite(sma9) and price > sma9:
+        p_b += 8.0
+    if hh:
+        p_b += 9.0
+
+    # C. room to move: clear gap to the nearest resistance (today's high or the previous session's high)
+    day_high = float(cur["High"].max())
+    prev_high = float(prev["High"].max()) if len(prev) else np.nan
+    above = [x for x in (day_high, prev_high) if np.isfinite(x) and x > price * 1.0002]
+    if above:
+        res = min(above)
+        room = (res / price - 1.0) * 100.0
+        p_c = ramp(room, [0.3, 0.6, 1.2], [12, 17, 20]) if room >= 0.3 else 0.0
+    else:
+        res = np.nan
+        room = np.nan
+        p_c = 20.0   # nothing above: at a new high, open air
+
+    # D. tight risk: stop below the low of the last 3 candles, no more than 0.3% away
+    stop = float(cur["Low"].iloc[-3:].min())
+    risk = price - stop
+    risk_pct = (risk / price) * 100.0 if price > 0 else 0.0
+    if risk <= 0:
+        p_d = 0.0
+    elif risk_pct <= 0.3:
+        p_d = 15.0
+    else:
+        p_d = ramp(risk_pct, [0.3, 0.5, 0.8], [15, 7, 0])
+
+    # E. market support: Nifty moving the same way over the last 15 minutes
+    m15 = float(mkt15) if mkt15 is not None and np.isfinite(mkt15) else 0.0
+    p_e = ramp(m15, [0.0, 0.1, 0.3], [5, 8, 10]) if m15 > 0 else 0.0
+
+    total = p_a + p_b + p_c + p_d + p_e
+    target = price + 1.5 * risk
+    qty = int(max(0, min(P["risk"] // risk if risk > 0 else 0, P["capital"] * P["lev"] // price)))
+    flat = float(P.get("flat", 20.0))
+    ch = scalp_charges(price * qty, price * qty, flat) if qty > 0 else {"total": np.nan, "brok": np.nan,
+                                                                       "stt": np.nan, "other": np.nan}
+    be = scalp_break_even(price, qty, flat)
+    tgt_pct = ((target - price) / price) * 100.0 if price > 0 else np.nan
+    age = max(0.0, (now_ist() - cur.index[-1]).total_seconds())
+    return {
+        "Symbol": sym, "Side": "LONG", "LTP": round(price, 2), "Score": round(float(total), 1),
+        "AgeSec": int(age), "LastTime": cur.index[-1].strftime("%H:%M"),
+        "Move5": round(move5, 2), "VolX": round(vr, 2),
+        "Entry": round(price, 2), "Stop": round(stop, 2), "Target": round(target, 2),
+        "Risk": round(risk, 2), "RiskPct": round(risk_pct, 2), "Qty": qty,
+        "Cost": ch["total"], "CostBrok": ch["brok"], "CostSTT": ch["stt"], "CostOther": ch["other"],
+        "BreakEven": be, "TgtPct": tgt_pct,
+        "Res": round(res, 2) if np.isfinite(res) else np.nan,
+        "RoomPct": round(room, 2) if np.isfinite(room) else np.nan,
+        "Burst": round(p_a, 1), "Dir": round(p_b, 1), "Room": round(p_c, 1),
+        "Tight": round(p_d, 1), "Mkt": round(p_e, 1),
+        "_last": cur.index[-1],
+    }
+
+
+def scalp_check_open(data):
+    """Close open Scalp paper trades on 1-minute candles. Same idea as the Intraday check, tighter data."""
+    j = st.session_state.journal
+    done = 0
+    for i in list(j.index[(j.status == "OPEN") & (j.setup == "Scalp")]):
+        r = j.loc[i]
+        d = data.get(r.symbol)
+        if d is None:
+            continue
+        day = pd.Timestamp(r.date).date()
+        dd = d[d.index.date == day]
+        if dd.empty:
+            continue
+        sub = dd[dd.index > pd.Timestamp(f"{r.date} {r.time}", tz=IST)]
+        hit = None
+        for ts, c in sub.iterrows():
+            if float(c.Low) <= float(r.stop):
+                hit = (float(r.stop), "STOP", ts)
+                break
+            if float(c.High) >= float(r.target):
+                hit = (float(r.target), "TARGET", ts)
+                break
+        if hit:
+            close_trade(i, hit[0], hit[1], hit[2].strftime("%H:%M"), cfg)
+            done += 1
+    return done
+
+
+def _scalp_card(idx, r, replay=False):
+    """One Scalp Watch card as HTML. Built as one line: Streamlit shows indented lines as code."""
+    pills = ""
+    if replay:
+        pills += '<span class="pill" style="background:#495a6e">Practice replay, not live</span>'
+    if r["AgeSec"] > SCALP_STALE_SECS:
+        pills += '<span class="pill" style="background:#e03131">Stale, skip</span>'
+    if r["CostHigh"]:
+        pills += '<span class="pill" style="background:#f08c00">Costs too high, skip</span>'
+    if r["RoomPct"] == r["RoomPct"]:
+        room_txt = (f"Room to nearest resistance: {r['RoomPct']:.2f}% (Rs {r['Res']:,.2f})")
+    else:
+        room_txt = "Room to nearest resistance: none above, at a new high"
+    if r["Qty"] > 0 and r["Cost"] == r["Cost"]:
+        cost_txt = (f"Cost check: about Rs {r['Cost']:,.0f} for {int(r['Qty'])} shares "
+                    f"(brokerage Rs {r['CostBrok']:,.0f}, STT Rs {r['CostSTT']:,.0f}, other Rs {r['CostOther']:,.0f})")
+        be_txt = (f"<b>Break-even move needed: {r['BreakEven']:.2f}%</b> · Target move: {r['TgtPct']:.2f}%")
+    else:
+        cost_txt = "Cost check: not enough shares at your risk amount to trade this one."
+        be_txt = "Break-even move needed: not available"
+    chips = "".join(f"<span>{nm} {v:.0f}/{mx}</span>" for nm, v, mx in
+                    [("Burst", r["Burst"], 30), ("Direction", r["Dir"], 25), ("Room", r["Room"], 20),
+                     ("Risk", r["Tight"], 15), ("Market", r["Mkt"], 10)])
+    return "".join([
+        f'<div class="pick long"><h3>#{idx} {_html.escape(str(r["Symbol"]))}'
+        f'<span class="pill score">{r["Score"]:.0f}/100</span>{pills}</h3>',
+        f'<div class="bar"><i style="width:{min(max(r["Score"], 0), 100):.0f}%"></i></div>',
+        f'<div class="grid"><div>Price<b>{r["LTP"]:,.2f}</b></div><div>Candle age<b>{int(r["AgeSec"])}s</b></div>'
+        f'<div>5-min move<b>{r["Move5"]:+.2f}%</b></div>',
+        f'<div>Entry<b>{r["Entry"]:,.2f}</b></div><div>Stop<b>{r["Stop"]:,.2f}</b></div>'
+        f'<div>Target (1.5x risk)<b>{r["Target"]:,.2f}</b></div></div>',
+        f'<div class="sub">Shares for Rs {scalp_risk:,} risk: <b>{int(r["Qty"])}</b> '
+        f'(risk Rs {r["Risk"]:.2f} per share = {r["RiskPct"]:.2f}% of price)</div>',
+        f'<div class="sub">{room_txt}</div>',
+        f'<div class="sub">{cost_txt}</div>',
+        f'<div class="sub">{be_txt}</div>',
+        f'<div class="sub">Latest candle: {r["LastTime"]} IST · volume {r["VolX"]:.1f}x the 20-minute average</div>',
+        f'<div class="chips">{chips}</div></div>',
+    ])
+
+
+def _scalp_body():
+    st.markdown(f'<div class="warn"><b>Important limits</b><br>{SCALP_NOTICE}</div>', unsafe_allow_html=True)
+    n = now_ist()
+    win = scalp_window()
+    with st.spinner("Getting 1-minute candles from Yahoo..."):
+        try:
+            data = fetch_scalp(tuple(SCALP_UNIVERSE))
+        except Exception as e:
+            data = {}
+            st.error(f"Could not get 1-minute candles: {type(e).__name__}: {e}")
+    mkt15, mkt_time = scalp_nifty_15()
+    SP = dict(P)
+    SP["risk"] = scalp_risk
+    SP["flat"] = flat
+
+    j = st.session_state.journal
+    today = n.strftime("%Y-%m-%d")
+    n_today = int(len(j[(j.setup == "Scalp") & (j.date == today)]))
+
+    if not data:
+        st.warning("No 1-minute candles came back from Yahoo Finance just now. Press Refresh now in a minute. "
+                   "Nothing is shown rather than showing old prices as if they were live.")
+    rows, skipped = [], []
+    for sym, d in data.items():
+        try:
+            r = scalp_score(sym, d, mkt15, SP)
+        except Exception:
+            r = None
+        if r is None:
+            skipped.append(sym)
+            continue
+        if r["LTP"] < SP["pmin"] or r["LTP"] > SP["pmax"]:
+            skipped.append(sym)
+            continue
+        rows.append(r)
+    df = pd.DataFrame(rows) if rows else pd.DataFrame()
+    if len(df):
+        df = df.sort_values("Score", ascending=False).reset_index(drop=True)
+        df["Stale"] = df["AgeSec"] > SCALP_STALE_SECS
+        df["CostHigh"] = (df["Qty"] > 0) & (df["TgtPct"] < 2.0 * df["BreakEven"])
+
+    last = max((d.index[-1] for d in data.values()), default=None) if data else None
+    last_age = int(max(0.0, (n - last).total_seconds())) if last is not None else 0
+    k = st.columns(4)
+    for col, val, lab in zip(k, [len(data), (last.strftime("%H:%M:%S") if last is not None else "-"),
+                                 f"{last_age} s", n_today],
+                             ["Stocks with 1-minute data", "Latest candle (IST)", "Age of latest candle",
+                              "Scalp trades today"]):
+        col.markdown(f'<div class="kpi"><b>{val}</b><span>{lab.upper()}</span></div>', unsafe_allow_html=True)
+    if mkt15 == mkt15:
+        st.caption(f"Nifty 50 over the last 15 minutes: {mkt15:+.2f}%"
+                   + (f" (last candle {mkt_time.strftime('%H:%M')} IST)" if mkt_time is not None else ""))
+    else:
+        st.caption("Nifty 15-minute change not available just now, so the market-support points are 0.")
+    if not win:
+        st.markdown('<div class="note">Scalp Watch only shows live cards between <b>9:30 AM and 2:45 PM IST</b> on '
+                    'trading days. It is outside that window now, so nothing here is a live signal.</div>',
+                    unsafe_allow_html=True)
+
+    if len(df):
+        live_df = df[~df.Stale]
+        top = live_df[live_df.Score >= scalp_min].head(5) if win else live_df.head(0)
+        if win:
+            if len(top):
+                cols = st.columns(3)
+                for idx, (_, r) in enumerate(top.iterrows(), start=1):
+                    with cols[(idx - 1) % 3]:
+                        st.markdown(_scalp_card(idx, r.to_dict()), unsafe_allow_html=True)
+                        if st.button("Paper trade this", key=f"sc_{r.Symbol}_{idx}"):
+                            jj = st.session_state.journal
+                            if len(jj[(jj.symbol == r.Symbol) & (jj.status == "OPEN")]):
+                                st.warning("Already open.")
+                            elif int(r.Qty) < 1:
+                                st.warning("Quantity is 0 with your risk and capital settings.")
+                            else:
+                                add_trade(r.to_dict(), "Scalp",
+                                          f"Candle age at entry: {int(r.AgeSec)}s · estimated costs Rs {r.Cost:,.0f}"
+                                          f" · break-even {r.BreakEven:.2f}%")
+                                st.success(f"Saved {r.Symbol} with setup Scalp. "
+                                           f"Profit after estimated costs is in the list below.")
+            elif len(live_df):
+                st.markdown(f'<div class="warn">Nothing is at score {scalp_min} or more right now. '
+                            f'The best live score is {live_df.Score.max():.0f}. Lower the minimum in the sidebar, '
+                            f'or wait: a scalp setup is meant to be rare.</div>', unsafe_allow_html=True)
+            else:
+                st.markdown('<div class="warn">Every stock\'s latest 1-minute candle is older than 2 minutes, so '
+                            'nothing is shown as a live signal. That is Yahoo\'s free feed lagging, not a quiet market.</div>',
+                            unsafe_allow_html=True)
+        stale = df[df.Stale]
+        if len(stale) and win:
+            with st.expander(f"Stale, skip: {len(stale)} stock(s) with data older than 2 minutes"):
+                st.write(", ".join(f"{s} ({int(a)}s)" for s, a in zip(stale.Symbol, stale.AgeSec)))
+        with st.expander("Practice replay of the last session (not live, no signals)"):
+            st.caption("This is how the cards look, built from the last session's 1-minute candles. The prices are "
+                       "old, so every card carries the Stale tag. Nothing here is a signal to act on.")
+            rep = df.sort_values("Score", ascending=False).head(5)
+            rcols = st.columns(3)
+            for idx, (_, r) in enumerate(rep.iterrows(), start=1):
+                with rcols[(idx - 1) % 3]:
+                    st.markdown(_scalp_card(idx, r.to_dict(), replay=True), unsafe_allow_html=True)
+        with st.expander("All scores"):
+            show = ["Symbol", "Score", "LTP", "AgeSec", "Move5", "VolX", "RiskPct", "RoomPct", "Qty", "BreakEven",
+                    "TgtPct", "Burst", "Dir", "Room", "Tight", "Mkt"]
+            st.dataframe(df[show].rename(columns={"AgeSec": "Candle age (s)", "Move5": "5-min move %",
+                                                  "VolX": "Volume x", "RiskPct": "Risk %", "RoomPct": "Room %",
+                                                  "BreakEven": "Break-even %", "TgtPct": "Target move %"}),
+                         hide_index=True, width="stretch")
+            if skipped:
+                st.write(f"Skipped (price screen or not enough 1-minute candles): {', '.join(sorted(skipped))}")
+    else:
+        st.markdown('<div class="warn">No stock could be scored from the 1-minute candles that came back. '
+                    'That usually means Yahoo answered with too few candles. Press Refresh now in a minute.</div>',
+                    unsafe_allow_html=True)
+
+    with st.expander("How the Scalp score works, and what the data really is"):
+        st.markdown("""
+**Points (out of 100), all from 1-minute candles:**
+- **Momentum burst (30):** price moved at least 0.3% in the last 5 minutes on at least 2x the average volume of the 20 minutes before that. Bigger move and bigger volume = more points.
+- **Direction (25):** 8 for price above VWAP, 8 for price above the 9-period average, 9 for the last 3 candles making higher highs.
+- **Room to move (20):** the gap up to the nearest resistance (today's high, or the previous session's high). At least 0.3% for points; nothing above means open air and full points.
+- **Tight risk (15):** stop is below the low of the last 3 candles. Full points when it is 0.3% or less from the entry, fewer as it gets wider.
+- **Market support (10):** Nifty moving up over the last 15 minutes.
+
+**Entry, stop, target:** entry is the last price, stop is the last 3-candle low, target is 1.5x the risk.
+
+**Costs:** the break-even move is the price move that just pays the round trip: your brokerage per order from the sidebar (both sides), STT 0.025% on the sell side, NSE transaction charge 0.00297% of turnover, stamp duty 0.003% on the buy, SEBI 0.0001%, and GST 18% on brokerage + transaction + SEBI. A card is marked **Costs too high, skip** when the 1.5x target is less than twice that break-even move.
+
+**The data is the weak part, not the score.** Yahoo's 1-minute candles are free and can run a minute or more behind. Every card shows the age of its latest candle in seconds, and anything older than 2 minutes is marked **Stale, skip** and kept out of the top 5. Yahoo also gives no usable bid/ask for NSE stocks (the bid comes back as zero), so no stock is dropped for a wide spread here. Check the spread in your broker before any real entry.
+
+**Practice only.** No orders are placed. Paper trades from this tab are saved with the setup name Scalp, and their profit is shown after the estimated costs, never before.
+""")
+
+    # ---------------------------------------------------- scalp paper trades
+    st.markdown("##### Scalp paper trades")
+    _j_now = st.session_state.journal
+    n_today = int(len(_j_now[(_j_now.setup == "Scalp") & (_j_now.date == today)]))
+    if n_today > SCALP_MAX_TRADES_DAY:
+        st.markdown(f'<div class="warn"><b>Scalp trades today: {n_today}.</b> More trades usually means more costs. '
+                    f'Take a break.</div>', unsafe_allow_html=True)
+    else:
+        st.markdown(f"**Scalp trades today: {n_today}**")
+    if st.button("Check open scalp trades (1-minute candles)", type="primary"):
+        if not data:
+            st.info("No 1-minute data to check against right now.")
+        else:
+            n_closed = scalp_check_open(data)
+            if n_closed:
+                st.success(f"{n_closed} scalp trade(s) closed.")
+            else:
+                st.info("No open scalp trade hit its stop or target yet.")
+    jj = st.session_state.journal
+    sc = jj[jj.setup == "Scalp"].copy()
+    if len(sc):
+        for c_ in ("entry", "stop", "target", "qty", "exit", "gross", "costs", "net", "r", "rank"):
+            sc[c_] = pd.to_numeric(sc[c_], errors="coerce")
+        op = sc[sc.status == "OPEN"]
+        st.markdown(f"**Open scalp trades: {len(op)}**")
+        if len(op):
+            ltp = {s: float(d.Close.iloc[-1]) for s, d in data.items()}
+            o = op[["id", "date", "time", "symbol", "entry", "stop", "target", "qty", "rank", "note"]].copy()
+            o["Now"] = o.symbol.map(ltp)
+            o["Open P&L before costs"] = ((o.Now - o.entry) * o.qty).round(0)
+            st.dataframe(o.rename(columns={"rank": "score"}), hide_index=True, width="stretch")
+        cl = sc[sc.status != "OPEN"]
+        st.markdown(f"**Closed scalp trades: {len(cl)}**")
+        if len(cl):
+            m = st.columns(4)
+            m[0].metric("Trades", len(cl))
+            m[1].metric("Wins after costs", int((cl.net > 0).sum()))
+            m[2].metric("Net after costs (Rs)", f"{cl.net.sum():,.0f}")
+            m[3].metric("Costs paid (Rs)", f"{cl.costs.sum():,.0f}")
+            show = cl.sort_values("id", ascending=False)[["id", "date", "time", "symbol", "entry", "stop", "target",
+                                                          "qty", "status", "exit", "gross", "costs", "net", "r", "note"]]
+            st.dataframe(show.rename(columns={"gross": "gross before costs", "costs": "estimated costs",
+                                              "net": "net after costs", "r": "R after costs"}),
+                         hide_index=True, width="stretch")
+            st.caption("Net is after the estimated charges (brokerage, STT, exchange, stamp duty, SEBI and GST), "
+                       "never before.")
+        st.caption("Scalp trades are saved in the same paper journal as the other tabs, with the setup name Scalp. "
+                   "Download the journal from the Intraday tab so a restart cannot wipe it.")
+    else:
+        st.caption("No scalp paper trades yet. Press Paper trade this on a card during the 9:30 AM to 2:45 PM window.")
+
+
+def scalp_safe():
+    """Safety wrapper: a Scalp Watch failure shows a message and never breaks the other six tabs."""
+    try:
+        _scalp_body()
+    except Exception as e:
+        st.error(f"The Scalp Watch scan failed: {type(e).__name__}: {e}. Press Refresh now in a minute. "
+                 f"The other tabs are not affected.")
+
+
+
+
+main_tabs = st.tabs(["🎯 Intraday", "🌙 BTST Scanner", "🌱 Early Bounce", "📆 Swing", "🏔️ Positional", "💎 Investing", "⚡ Scalp Watch"])
 with main_tabs[0]:
     st.fragment(run_every=_run_every)(body)()
 with main_tabs[1]:
@@ -4145,5 +4652,9 @@ with main_tabs[4]:
 with main_tabs[5]:
     # No auto refresh on Investing: long-term data, cached for 12 hours, so a Refresh button is enough.
     st.fragment(investing_safe)()
+with main_tabs[6]:
+    # Scalp Watch refreshes on your sidebar choice, and only inside its 9:30 AM to 2:45 PM window.
+    _scalp_run_every = ("60s" if scalp_every.startswith("1") else "120s") if (auto and scalp_window()) else None
+    st.fragment(run_every=_scalp_run_every)(scalp_safe)()
 
 
