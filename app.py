@@ -4429,9 +4429,9 @@ def _scalp_card(idx, r, replay=False):
         f'<div class="grid"><div>Price<b>{r["LTP"]:,.2f}</b></div><div>Candle age<b>{int(r["AgeSec"])}s</b></div>'
         f'<div>5-min move<b>{r["Move5"]:+.2f}%</b></div>',
         f'<div>Entry<b>{r["Entry"]:,.2f}</b></div><div>Stop<b>{r["Stop"]:,.2f}</b></div>'
-        f'<div>Target (1.5x risk)<b>{r["Target"]:,.2f}</b></div></div>',
+        f'<div>Target<b>{r["Target"]:,.2f}</b></div></div>',
         f'<div class="sub">Shares for Rs {scalp_risk:,} risk: <b>{int(r["Qty"])}</b> '
-        f'(risk Rs {r["Risk"]:.2f} per share = {r["RiskPct"]:.2f}% of price)</div>',
+        f'(risk Rs {r["Risk"]:.2f} per share = {r["RiskPct"]:.2f}% of price, target 1.5x the risk)</div>',
         f'<div class="sub">{room_txt}</div>',
         f'<div class="sub">{cost_txt}</div>',
         f'<div class="sub">{be_txt}</div>',
