@@ -1,5 +1,5 @@
 """
-Intraday Hunter v3 - SCORING version (NSE cash segment, Yahoo Finance data)
+Intraday Hunter v4 - scoring + BTST + Early Bounce + Swing (NSE cash segment, Yahoo Finance data)
 
 What changed from v2:
   * The old 5-stage strict funnel (a stock had to pass every stage) is gone.
@@ -438,6 +438,9 @@ with st.sidebar:
     eb_min = st.slider("Minimum score (Early Bounce)", 0, 100, 55, 5)
     eb_risk = st.number_input("Risk per Early Bounce trade (Rs)", 50, 100000, 500, 50)
     eb_every = st.selectbox("Early Bounce refresh every", ["1 minute", "2 minutes"], index=1)
+    st.markdown("**Swing**")
+    swing_min = st.slider("Minimum score (Swing)", 0, 100, 60, 5)
+    swing_risk = st.number_input("Risk per Swing trade (Rs)", 50, 100000, 500, 50)
     auto = st.checkbox("Auto refresh during market hours", True)
     show_why = st.checkbox("Show news and move reason", True)
     every = st.selectbox("Refresh every", ["1 minute", "2 minutes"], index=1)
@@ -2260,10 +2263,597 @@ def eb_safe():
 
 
 
+# ============================================================ SWING TAB (fourth tab)
+# Finds stocks in an uptrend that pulled back to support on lower volume and are turning up again.
+# Slower trades (3 to 10 trading days), checked once a day after 3:30 PM IST. Daily candles only.
+# Everything in this section is new. Nothing above it is changed, so the other three tabs keep working.
+SWING_JOURNAL = "swing_journal.csv"
+SWING_COLS = ["id", "date", "symbol", "entry", "stop", "target", "target2", "qty", "score", "status", "exit",
+              "exit_date", "gross", "costs", "net", "r", "days", "label", "note"]
+
+
+@st.cache_data(ttl=4 * 3600, show_spinner=False)
+def fetch_swing_daily(symbols):
+    """Daily candles for the Swing tab, cached for 4 hours (the tab is used once a day).
+    One year is downloaded so the 52-week high is a real 52-week high; the setup itself only looks at
+    the last 6 months. A bad batch or a bad symbol is skipped, never a crash."""
+    out = {}
+    for i in range(0, len(symbols), CHUNK):
+        part = symbols[i:i + CHUNK]
+        tick = [s + ".NS" for s in part]
+        try:
+            raw = yf.download(tick, period="1y", interval="1d", group_by="ticker",
+                              auto_adjust=False, progress=False, threads=True)
+        except Exception:
+            continue
+        for s, t in zip(part, tick):
+            try:
+                d = clean(raw, t, len(tick) > 1)
+                if d is None:
+                    continue
+                d = d.dropna(subset=["Open", "High", "Low", "Close"]).copy()
+                d["Volume"] = d["Volume"].fillna(0)
+                if len(d) > 70:
+                    out[s] = d
+            except Exception:
+                continue
+    return out
+
+
+@st.cache_data(ttl=4 * 3600, show_spinner=False)
+def fetch_swing_nifty():
+    """Nifty 50 daily candles for the market-trend points. Returns None if Yahoo fails."""
+    try:
+        raw = yf.download("^NSEI", period="1y", interval="1d", auto_adjust=False, progress=False)
+        d = clean(raw, "^NSEI", False)
+        if d is None or len(d) < 55:
+            return None
+        return d
+    except Exception:
+        return None
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def result_soon(sym, today_str, days=7):
+    """Results (earnings) date check for the Swing tab: is it inside the next 7 days?
+    Returns a dict: known = False when Yahoo has no date for this stock (common for NSE names).
+    Never raises."""
+    try:
+        cal = yf.Ticker(sym + ".NS").calendar
+        dates = cal.get("Earnings Date", []) if isinstance(cal, dict) else []
+        today = pd.Timestamp(today_str).date()
+        end = today + pd.Timedelta(days=days).to_pytimedelta()
+        ds = []
+        for x in dates or []:
+            try:
+                ds.append(pd.Timestamp(x).date())
+            except Exception:
+                continue
+        if not ds:
+            return {"known": False, "date": "", "within": False}
+        future = sorted(x for x in ds if x >= today)
+        nxt = future[0] if future else sorted(ds)[-1]
+        return {"known": True, "date": nxt.strftime("%d %b %Y"), "within": bool(today <= nxt <= end)}
+    except Exception:
+        return {"known": False, "date": "", "within": False}
+
+
+# ---- Swing journal (its own file, separate from the intraday journal and the BTST journal)
+def swing_norm(df):
+    for c_ in SWING_COLS:
+        if c_ not in df.columns:
+            df[c_] = np.nan
+    df = df[SWING_COLS].copy()
+    for c_ in ("date", "symbol", "status", "exit_date", "label", "note"):
+        df[c_] = df[c_].fillna("").astype(str)
+    for c_ in ("id", "entry", "stop", "target", "target2", "qty", "score", "exit", "gross", "costs", "net", "r", "days"):
+        df[c_] = pd.to_numeric(df[c_], errors="coerce")
+    return df
+
+
+def swing_load():
+    if os.path.exists(SWING_JOURNAL):
+        try:
+            return swing_norm(pd.read_csv(SWING_JOURNAL))
+        except Exception:
+            pass
+    return swing_norm(pd.DataFrame(columns=SWING_COLS))
+
+
+def swing_save():
+    try:
+        st.session_state.swing_journal.to_csv(SWING_JOURNAL, index=False)
+    except Exception:
+        pass
+
+
+def swing_add(r):
+    j = st.session_state.swing_journal
+    nid = int(pd.to_numeric(j["id"], errors="coerce").max() + 1) if len(j) else 1
+    new = {"id": nid, "date": r["_date"], "symbol": r["Symbol"], "entry": r["Entry"], "stop": r["Stop"],
+           "target": r["T1"], "target2": (r["T2"] if r.get("T2") is not None else np.nan), "qty": r["Qty"],
+           "score": r["Score"], "status": "OPEN", "label": r.get("Label", "Swing")}
+    st.session_state.swing_journal = swing_norm(pd.concat([j, pd.DataFrame([new])], ignore_index=True))
+    swing_save()
+
+
+def swing_close(i, price, exit_date):
+    """Close a swing trade with the exit price and exit date the owner types in."""
+    j = st.session_state.swing_journal
+    r = j.loc[i]
+    q = float(r.qty) if pd.notna(r.qty) else 0.0
+    gross = (price - float(r.entry)) * q
+    costs = 2 * cfg["flat"] + cfg["pct"] / 100 * (float(r.entry) + price) * q
+    risk = (float(r.entry) - float(r.stop)) * q
+    held = 0
+    try:
+        held = int(np.busday_count(pd.Timestamp(r.date).date(), pd.Timestamp(exit_date).date()))
+    except Exception:
+        held = 0
+    j.loc[i, ["status", "exit", "exit_date"]] = ["CLOSED", round(price, 2), str(exit_date)]
+    j.loc[i, ["gross", "costs", "net"]] = [round(gross, 2), round(costs, 2), round(gross - costs, 2)]
+    j.loc[i, "r"] = round((gross - costs) / risk, 2) if risk > 0 else np.nan
+    j.loc[i, "days"] = held
+    st.session_state.swing_journal = j
+    swing_save()
+
+
+def swing_score(sym, d, P, ctx):
+    """Score one stock 0-100 for the Swing setup on daily candles.
+    Returns a dict (same column names as the other tabs, so the shared news box and journal work),
+    or None when the stock fails the price / liquidity filter or has too little data."""
+    d = d.copy()
+    if len(d) < 70:
+        return None
+    o, h, l, c, v = (d[x].to_numpy(float) for x in ("Open", "High", "Low", "Close", "Volume"))
+    close = float(c[-1])
+    if close <= 0:
+        return None
+    avg20v = float(np.mean(v[-21:-1]))
+    if not (P["pmin"] <= close <= P["pmax"]) or avg20v < P["min_vol"]:
+        return None
+
+    sma20 = float(np.mean(c[-20:]))
+    sma50 = float(np.mean(c[-50:]))
+    sma50_prev = float(np.mean(c[-60:-10]))   # the 50-day average 10 sessions ago (is it sloping up?)
+    tags = []
+
+    # ---------------- A. Uptrend (25)
+    above50 = close > sma50
+    slope_up = sma50 > sma50_prev
+    p_above = (10.0 if slope_up else 6.0) if above50 else 0.0
+    p_20_50 = 8.0 if sma20 > sma50 else 0.0
+    high52 = float(np.max(h[-250:]))          # 52-week high (we download one year of daily candles)
+    from_high = (high52 - close) / high52 * 100 if high52 > 0 else 99.0
+    p_near_high = float(np.interp(from_high, [0, 10, 25, 40], [7, 7, 2, 0]))
+    A = p_above + p_20_50 + p_near_high
+    if above50 and p_20_50 > 0:
+        tags.append("Uptrend")
+
+    # ---------------- B. Healthy pullback (25)
+    # The recent swing high: the highest high of the last 10 completed sessions (yesterday and back).
+    n = len(h)
+    win_hi = h[n - 11:n - 1]
+    if len(win_hi) < 5:
+        return None
+    sh_idx = (n - 11) + int(np.argmax(win_hi))
+    swing_high = float(h[sh_idx])
+    pull_days = (n - 1) - sh_idx              # sessions from the swing high to today
+    pull_pct = (close / swing_high - 1) * 100  # negative when it has pulled back
+    depth = -pull_pct
+    p_pull = 0.0
+    if 3.0 <= depth <= 10.0 and 3 <= pull_days <= 10:
+        if depth < 4.0:
+            p_pull = float(np.interp(depth, [3, 4], [6, 10]))
+        elif depth <= 8.0:
+            p_pull = 10.0
+        else:
+            p_pull = float(np.interp(depth, [8, 10], [10, 6]))
+    # Pullback volume: average volume from the swing high to yesterday, against the 20-day average.
+    pb_vol = float(np.mean(v[sh_idx:n - 1])) if sh_idx < n - 1 else avg20v
+    vol_ratio = pb_vol / avg20v if avg20v > 0 else 1.0
+    p_vol = float(np.interp(vol_ratio, [0.6, 0.8, 1.0, 1.3], [8, 8, 3, 0]))
+    # Near support: the 20-day average, the 50-day average, or the last confirmed swing low (within 2%).
+    piv = _pivot_lows(l, 2)
+    sup = [(abs(close - sma20) / close * 100, "20-day average", sma20),
+           (abs(close - sma50) / close * 100, "50-day average", sma50)]
+    if piv:
+        sup.append((abs(close - float(l[piv[-1]])) / close * 100, "previous swing low", float(l[piv[-1]])))
+    sup.sort()
+    near = [x for x in sup if x[0] <= 2.0]
+    p_sup = 7.0 if near else 0.0
+    if near:
+        support_txt = " and ".join(f"{nm} {lvl:.2f}" for _, nm, lvl in near[:2])
+    else:
+        support_txt = f"none within 2% (nearest {sup[0][1]} {sup[0][2]:.2f}, {sup[0][0]:.1f}% away)"
+    B = p_pull + p_vol + p_sup
+    if p_vol >= 6:
+        tags.append("Low-volume pullback")
+    if any(nm == "20-day average" for _, nm, _ in near):
+        tags.append("Pullback to 20-day avg")
+    elif near:
+        tags.append("At support")
+
+    # ---------------- Trade plan (built before D, because the stop distance is part of the score)
+    entry = float(h[-1]) * 1.001                 # just above the latest candle's high, to confirm the turn
+    pull_low = float(np.min(l[-10:]))            # lowest low of the last 5 to 10 sessions
+    stop = pull_low * 0.999                      # just below the pullback low
+    if stop >= entry:
+        stop = float(np.min(l[-5:])) * 0.999
+    if stop >= entry:
+        stop = entry * 0.99
+    risk = entry - stop
+    t1 = entry + 2 * risk                        # Target 1 = 2 times the risk
+    t2 = swing_high if swing_high > t1 * 1.001 else None   # Target 2 = previous swing high, if further away
+    qty = int(max(0, min(P["risk"] // risk if risk > 0 else 0, P["capital"] * P["lev"] // entry)))
+
+    # ---------------- C. Turn up confirmed (25)
+    rsi = _rsi(d.Close).to_numpy(float)
+    r_now, r_prev = float(rsi[-1]), float(rsi[-2])
+    rng = float(h[-1] - l[-1])
+    body = float(c[-1] - o[-1])
+    green = body > 0
+    strong_body = rng > 0 and green and (body / rng) >= 0.5 and close >= float(l[-1] + 0.6 * rng)
+    if green and close > float(h[-2]):
+        p_turn, turn_txt = 10.0, "green candle closing above yesterday's high"
+    elif green and close > float(c[-2]) and strong_body:
+        p_turn, turn_txt = 6.0, "strong green candle above yesterday's close"
+    else:
+        p_turn, turn_txt = 0.0, "no turn-up candle yet"
+    vol_up = float(v[-1]) > float(v[-2])
+    p_tvol = 7.0 if (vol_up and float(v[-2]) > 0 and float(v[-1]) / float(v[-2]) >= 1.2) else (5.0 if vol_up else 0.0)
+    if r_now > r_prev and 40 <= r_now <= 60:
+        p_rsi = 8.0
+    elif r_now > r_prev:
+        p_rsi = 5.0
+    else:
+        p_rsi = 0.0
+    C = p_turn + p_tvol + p_rsi
+    if p_turn > 0 and p_tvol > 0:
+        tags.append("Turn up confirmed")
+
+    # ---------------- D. Not extended and not risky (15)
+    ext = (close / sma20 - 1) * 100
+    p_ext = float(np.interp(ext, [4, 8], [6, 0]))     # no more than 4% above the 20-day average
+    risk_pct = risk / entry * 100 if entry > 0 else 99.0
+    p_stop = 6.0 if risk_pct <= 6.0 else 0.0
+    wide = risk_pct > 6.0                             # "Wide stop, reduce size"
+    gap = False
+    for i in range(max(1, n - 5), n):
+        if float(o[i]) < float(c[i - 1]) * 0.98:      # a gap down of more than 2%
+            gap = True
+    p_gap = 0.0 if gap else 3.0
+    D = p_ext + p_stop + p_gap
+
+    # ---------------- E. Market support (10)
+    E = 10.0 if ctx.get("nifty_above50") else 0.0
+
+    total = float(min(A + B + C + D + E, 100.0))
+
+    # The 5 ticks shown on each card. "X of 5" is counted from this same list, so it always matches.
+    checks = [("Above 50-day average", bool(above50)),
+              ("Pullback on low volume", bool(vol_ratio < 1.0)),
+              ("Near support", bool(near)),
+              ("Turn-up candle", bool(p_turn > 0)),
+              ("Nifty trend OK", bool(ctx.get("nifty_above50")))]
+    ticks = sum(1 for _, ok in checks if ok)
+
+    if above50 and p_20_50 > 0 and p_pull >= 6 and p_turn > 0 and near:
+        label = "Swing setup"
+    elif above50 and p_pull >= 6:
+        label = "Pullback in uptrend"
+    elif above50:
+        label = "Uptrend, no turn yet"
+    else:
+        label = "Watchlist"
+
+    return {"Symbol": sym, "Side": "LONG", "Close": round(close, 2),
+            "Chg %": round((close / float(c[-2]) - 1) * 100, 2) if float(c[-2]) > 0 else 0.0,
+            "VolX": round(float(v[-1]) / avg20v, 2) if avg20v > 0 else 0.0,
+            "Score": round(total, 1), "Label": label, "tags": tags, "checks": checks, "ticks": ticks,
+            "Up": round(A, 1), "Pull": round(B, 1), "Turn": round(C, 1), "Risk": round(D, 1), "Market": round(E, 1),
+            "Entry": round(entry, 2), "Stop": round(stop, 2), "T1": round(t1, 2),
+            "T2": (round(t2, 2) if t2 is not None else None), "Risk/sh": round(risk, 2),
+            "RiskPct": round(risk_pct, 2), "Qty": qty, "Wide": wide,
+            "Support": support_txt, "NearSup": bool(near), "PullPct": round(pull_pct, 2), "PullDays": int(pull_days),
+            "Depth": round(depth, 2), "FromHigh": round(from_high, 1), "Ext": round(ext, 2),
+            "RSI": round(r_now, 1), "TurnTxt": turn_txt, "VolRatio": round(vol_ratio, 2), "Gap": gap,
+            "Sma20": round(sma20, 2), "Sma50": round(sma50, 2), "SwingHigh": round(swing_high, 2),
+            "PullLow": round(pull_low, 2), "PrevClose": round(float(c[-2]), 2),
+            "PrevDate": d.index[-2].strftime("%a %d %b"), "_date": d.index[-1].strftime("%Y-%m-%d")}
+
+
+def swing_body():
+    """The whole Swing tab. Wrapped by swing_safe() so a failure here can never break the other tabs."""
+    st.markdown('<div class="note">Swing looks for stocks in an <b>uptrend</b> that pulled back to support on '
+                '<b>lower volume</b> and are <b>turning up again</b>. Hold 3 to 10 trading days. Best checked once a day '
+                'after 3:30 PM IST.</div>', unsafe_allow_html=True)
+    with st.expander("ℹ️ How the Swing score works", expanded=False):
+        st.markdown("""
+Every stock gets up to **100 points** from daily candles:
+- **Uptrend (25):** price above the 50-day average (10, full points when the 50-day average is also sloping up), the 20-day average above the 50-day average (8), and price within 25% of its 52-week high (7, more when closer).
+- **Healthy pullback (25):** it fell 3% to 10% from its recent swing high over the last 3 to 10 sessions (10), the average volume during that pullback was below the 20-day average (8, full points below 80%), and price is within 2% of the 20-day average, the 50-day average or a previous swing low (7). The card shows which support it is near.
+- **Turn up confirmed (25):** the latest candle is green and closes above yesterday's high (10, or 6 for a strong green body above yesterday's close), its volume is higher than yesterday's (7), and RSI(14) is turning up, best from the 40 to 50 zone (8).
+- **Not extended and not risky (15):** no more than 4% above the 20-day average (6), the stop is no wider than 6% of the entry (6, otherwise you see "Wide stop, reduce size"), and no gap down of more than 2% in the last 5 sessions (3).
+- **Market support (10):** Nifty 50 is above its 50-day average. If not, 0 points and a red banner.
+
+A card is only shown when it has **at least 3 of the 5 ticks** (above 50-day average, pullback on low volume, near support, turn-up candle, Nifty trend OK) and reaches your minimum score. If nothing qualifies you get "No good swing setup today. Waiting is also a trade."
+
+**Trade plan:** entry just above the latest candle's high, stop just below the pullback low (the lowest low of the last 10 sessions), Target 1 = 2 times the risk, Target 2 = the previous swing high when it is further away.
+
+**Holding plan:** review in 3 to 10 trading days. Exit if the stop is hit on a closing basis, or if price closes below the 20-day average two days in a row.
+""")
+    st.markdown('<div class="warn"><b>Swing trades are held overnight and over weekends.</b> News, results or global events '
+                'can make a stock gap below the stop-loss. Use small size. This tool is for paper trading and learning, '
+                'not investment advice.</div>', unsafe_allow_html=True)
+
+    n_ = now_ist()
+    mkt_hours = n_.weekday() < 5 and dtime(9, 15) <= n_.time() <= dtime(15, 30)
+    if mkt_hours:
+        st.markdown('<div class="note">The market is open now, so <b>today\'s candle is not final</b>. This tab is meant to be '
+                    'checked after 3:30 PM IST, when the day\'s candle is complete.</div>', unsafe_allow_html=True)
+
+    rc = st.columns([1, 3])
+    if rc[0].button("Refresh Swing data", key="sw_refresh"):
+        st.cache_data.clear()
+        st.rerun()
+
+    with st.spinner("Getting daily prices for the Swing scan (cached for a few hours)..."):
+        try:
+            sdata = fetch_swing_daily(tuple(symbols))
+        except Exception as e:
+            sdata = {}
+            st.error(f"Could not get daily prices: {e}")
+        snifty = fetch_swing_nifty()
+    if not sdata:
+        st.warning("No daily data came back from Yahoo Finance. Press Refresh Swing data in a minute.")
+        return
+
+    # Market trend (10): Nifty 50 above its 50-day average
+    ctx = {"nifty_above50": False, "nifty_txt": "Nifty 50 data is not available right now, so market points are 0."}
+    try:
+        if snifty is not None and len(snifty) >= 55:
+            nc = snifty.Close.to_numpy(float)
+            sma50n = float(np.mean(nc[-50:]))
+            ctx["nifty_above50"] = bool(nc[-1] > sma50n)
+            ctx["nifty_txt"] = (f"Nifty 50 {nc[-1]:,.0f} is {'above' if ctx['nifty_above50'] else 'below'} its 50-day "
+                                f"average ({sma50n:,.0f})")
+    except Exception:
+        pass
+    if not ctx["nifty_above50"]:
+        st.markdown('<div class="warn"><b>Market trend is weak, swing trades are riskier now.</b> '
+                    f'{_html.escape(ctx["nifty_txt"])}</div>', unsafe_allow_html=True)
+    else:
+        st.caption(ctx["nifty_txt"])
+
+    latest = max(d.index[-1] for d in sdata.values())
+    P3 = dict(pmin=(ps_min if ps_on else pmin), pmax=(ps_max if ps_on else pmax), min_vol=min_vol,
+              risk=swing_risk, capital=capital, lev=lev)
+    rows, skipped = [], []
+    for sym, d in sdata.items():
+        try:
+            if d.index[-1].date() != latest.date():   # stale or halted stock
+                skipped.append(sym)
+                continue
+            r = swing_score(sym, d, P3, ctx)
+            if r:
+                rows.append(r)
+            else:
+                skipped.append(sym)
+        except Exception:
+            skipped.append(sym)                       # a bad stock is skipped, the scan continues
+    df = pd.DataFrame(rows)
+    if len(df):
+        df = df.sort_values(["ticks", "Score"], ascending=[False, False]).reset_index(drop=True)
+    else:
+        df = pd.DataFrame()
+
+    good = df[(df.ticks >= 3) & (df.Score >= swing_min)].head(10) if len(df) else pd.DataFrame()
+    k = st.columns(4)
+    for col, val, lab in zip(k, [len(sdata), len(df), len(good), now_ist().strftime("%H:%M:%S")],
+                             ["Stocks scanned", "Passed basic filter", f"Score {swing_min}+ and 3+ ticks",
+                              "Last updated (IST)"]):
+        col.markdown(f'<div class="kpi"><b>{val}</b><span>{lab.upper()}</span></div>', unsafe_allow_html=True)
+    if ps_on:
+        n_rng = sum(1 for d_ in sdata.values() if len(d_) and ps_min <= float(d_["Close"].iloc[-1]) <= ps_max)
+        st.markdown(f"**Price screen ON: Rs {ps_min:,.0f} to Rs {ps_max:,.0f}, {n_rng} stocks in range**")
+    st.caption(f"Latest daily candle: {latest.strftime('%d %b %Y')} · daily data is cached for 4 hours, so press "
+               f"Refresh Swing data after the close for the final candle.")
+
+    t1, t2 = st.tabs(["📈 Top 10 Swing", "📒 Swing paper trades"])
+
+    # -------------------------------------------------------- top 10 swing cards
+    with t1:
+        if not len(df):
+            st.info("No stock passed the basic filter. Try lowering the volume filter in the sidebar, or untick the price screen.")
+        elif not len(good):
+            st.markdown('<div class="warn"><b>No good swing setup today. Waiting is also a trade.</b><br>'
+                        'No stock has 3 or more ticks and your minimum score right now.</div>', unsafe_allow_html=True)
+        else:
+            why = why_map(good, sdata, "daily")
+            cols = st.columns(3)
+            for idx, (_, r) in enumerate(good.iterrows()):
+                res = result_soon(r["Symbol"], latest.strftime("%Y-%m-%d"), 7)
+                if res.get("within"):
+                    res_html = (f'<div class="warn">Results on {_html.escape(res["date"])}, within 7 days. '
+                                f'Results can gap the stock past your stop.</div>')
+                elif res.get("known"):
+                    res_html = f'<div class="sub">Next results: {_html.escape(res["date"])} (not within 7 days)</div>'
+                else:
+                    res_html = '<div class="sub">Check the results date on NSE before buying.</div>'
+                tagh = "".join(f'<span class="pill label" style="margin:2px 4px 2px 0">{_html.escape(tg)}</span>'
+                               for tg in r["tags"]) or '<span class="sub">No setup tags yet</span>'
+                checklist = "".join(f'<div class="sub">{"✅" if ok else "❌"} {_html.escape(nm)}</div>'
+                                    for nm, ok in r["checks"])
+                chips = "".join(f"<span>{nm} {v:.0f}/{mx}</span>" for nm, v, mx in
+                                [("Uptrend", r["Up"], 25), ("Pullback", r["Pull"], 25), ("Turn up", r["Turn"], 25),
+                                 ("Not extended", r["Risk"], 15), ("Market", r["Market"], 10)])
+                wide = '<div class="warn">Wide stop, reduce size</div>' if bool(r["Wide"]) else ""
+                t2_txt = (f'{r["T2"]:.2f} (previous swing high)' if pd.notna(r["T2"]) else "previous swing high is closer than Target 1")
+                gap_txt = '<div class="sub">Gap down of more than 2% in the last 5 sessions: no points in this part.</div>' if bool(r["Gap"]) else ""
+                html = "".join([
+                    f'<div class="pick long"><h3>#{idx + 1} {r["Symbol"]}<span class="pill score">{r["Score"]:.0f}/100</span></h3>',
+                    f'<div class="bar"><i style="width:{min(float(r["Score"]), 100):.0f}%"></i></div>',
+                    f'<div class="sub"><span class="pill label" style="margin-left:0">{_html.escape(r["Label"])}</span></div>',
+                    f'<div class="grid"><div>Close<b>{r["Close"]:.2f}</b></div><div>Change<b>{r["Chg %"]:+.2f}%</b></div>'
+                    f'<div>Volume<b>{r["VolX"]:.1f}x</b></div>',
+                    f'<div>Entry<b>{r["Entry"]:.2f}</b></div><div>Stop<b>{r["Stop"]:.2f}</b></div>'
+                    f'<div>Target 1<b>{r["T1"]:.2f}</b></div></div>',
+                    f'<div class="sub">Target 2: {t2_txt}</div>',
+                    f'<div class="sub">Support it is near: <b>{_html.escape(r["Support"])}</b></div>',
+                    f'<div class="sub">Pullback {r["PullPct"]:+.1f}% from the swing high over {int(r["PullDays"])} session(s) · '
+                    f'{r["FromHigh"]:.1f}% below the 52-week high · RSI {r["RSI"]:.0f}</div>',
+                    f'<div class="sub">Shares for Rs {swing_risk:,} risk: <b>{int(r["Qty"])}</b> '
+                    f'(risk Rs {r["Risk/sh"]:.2f} per share, {r["RiskPct"]:.1f}% of entry)</div>',
+                    wide,
+                    f'<div class="sub">Prev close: {r["PrevClose"]:.2f} ({_html.escape(r["PrevDate"])})</div>',
+                    f'<div>{tagh}</div>',
+                    f'<div class="sub"><b>Checks: {int(r["ticks"])} of 5</b></div>',
+                    checklist,
+                    f'<div class="sub">Turn-up: {_html.escape(r["TurnTxt"])} · pullback volume {r["VolRatio"]:.2f}x the 20-day average</div>',
+                    gap_txt,
+                    res_html,
+                    f'<div class="sub"><b>Plan:</b> review in 3 to 10 trading days. Exit if the stop is hit on a closing basis, '
+                    f'or if the price closes below the 20-day average two days in a row.</div>',
+                    f'<div class="chips">{chips}</div>', why.get(r["Symbol"], ""), '</div>'])
+                with cols[idx % 3]:
+                    st.markdown(html, unsafe_allow_html=True)
+                    if st.button("Paper trade this swing", key=f"sw_{r['Symbol']}_{idx}"):
+                        j = st.session_state.swing_journal
+                        if len(j[(j.symbol == r["Symbol"]) & (j.status == "OPEN")]):
+                            st.warning("Already open.")
+                        elif int(r["Qty"]) < 1:
+                            st.warning("Quantity is 0 with your risk and capital settings.")
+                        else:
+                            swing_add(r.to_dict())
+                            st.success("Saved as a Swing paper trade. See the Swing paper trades tab.")
+            st.caption("Score is for ranking only. It is not a chance of winning. A gap down can jump straight past your stop.")
+            why_notes()
+            with st.expander("All scores"):
+                show = ["Symbol", "Score", "ticks", "Label", "Close", "Chg %", "VolX", "PullPct", "PullDays", "FromHigh",
+                        "RSI", "Support", "Up", "Pull", "Turn", "Risk", "Market"]
+                st.dataframe(df[show].rename(columns={"ticks": "Ticks of 5"}), hide_index=True, width="stretch")
+                if skipped:
+                    st.write(f"Skipped (filter, stale data or missing Yahoo data): {', '.join(skipped)}")
+
+    # -------------------------------------------------------- swing paper trades and journal
+    with t2:
+        j = st.session_state.swing_journal
+        op = j[j.status == "OPEN"]
+        st.markdown(f"##### Open swing trades ({len(op)})")
+        if len(op):
+            lastpx = {s: float(d.Close.iloc[-1]) for s, d in sdata.items()}
+            o = op[["id", "date", "symbol", "entry", "stop", "target", "qty", "score", "label"]].copy()
+            o["Last close"] = o.symbol.map(lastpx)
+            o["Open P&L"] = ((o["Last close"] - o.entry) * o.qty).round(0)
+            o["Days held"] = [_days_held(x) for x in o.date]
+            st.dataframe(o, hide_index=True, width="stretch")
+            st.markdown("**Enter the exit price and exit date when you close it**")
+            a, b, c_ = st.columns(3)
+            cid = a.selectbox("Close trade #", list(op.id.astype(int)), key="sw_cid")
+            sym_ = op[op.id == cid].symbol.iloc[0]
+            px = b.number_input("Exit price", 0.0, 1000000.0, float(lastpx.get(sym_, 0.0)), 0.05, key="sw_px")
+            xd = c_.date_input("Exit date", value=now_ist().date(), key="sw_xd")
+            if st.button("Save swing exit", key="sw_exit"):
+                if px <= 0:
+                    st.warning("Enter the exit price first.")
+                elif pd.Timestamp(xd).date() < pd.Timestamp(op[op.id == cid].date.iloc[0]).date():
+                    st.warning("The exit date is before the entry date.")
+                else:
+                    swing_close(j.index[j.id == cid][0], float(px), str(pd.Timestamp(xd).date()))
+                    st.rerun()
+        else:
+            st.caption("No open swing trades.")
+
+        cl = j[j.status == "CLOSED"].copy()
+        st.markdown(f"##### Closed swing trades ({len(cl)})")
+        if len(cl):
+            for c_ in ("net", "gross", "costs", "r", "days"):
+                cl[c_] = pd.to_numeric(cl[c_], errors="coerce")
+            m = st.columns(5)
+            m[0].metric("Trades", len(cl))
+            m[1].metric("Win rate", f"{(cl.net > 0).mean() * 100:.0f}%")
+            m[2].metric("Net P&L (Rs)", f"{cl.net.sum():,.0f}")
+            m[3].metric("Average win (Rs)", f"{cl.net[cl.net > 0].mean():,.0f}" if (cl.net > 0).any() else "-")
+            m[4].metric("Average loss (Rs)", f"{cl.net[cl.net <= 0].mean():,.0f}" if (cl.net <= 0).any() else "-")
+            st.dataframe(cl.sort_values("id", ascending=False), hide_index=True, width="stretch")
+        else:
+            st.caption("No closed swing trades yet. Save an exit price above to close one.")
+
+        # ---- All four setups side by side (each journal is kept separate, nothing is merged)
+        st.markdown("##### All four setups compared")
+        ij = st.session_state.get("journal")
+        bj = st.session_state.get("btst_journal")
+        rows_cmp = []
+        if ij is not None and len(ij):
+            ii = ij[ij.status != "OPEN"].copy()
+            ii["net"] = pd.to_numeric(ii["net"], errors="coerce")
+            rows_cmp.append(_setup_stats("Intraday", ii.net[ii.setup != "Early Bounce"]))
+            rows_cmp.append(_setup_stats("Early Bounce", ii.net[ii.setup == "Early Bounce"]))
+        if bj is not None and len(bj):
+            bb = bj[bj.status == "CLOSED"].copy()
+            bb["net"] = pd.to_numeric(bb["net"], errors="coerce")
+            rows_cmp.append(_setup_stats("BTST", bb.net))
+        cc = cl["net"] if len(cl) else pd.Series(dtype=float)
+        rows_cmp.append(_setup_stats("Swing", cc))
+        cmp_df = pd.DataFrame(rows_cmp)
+        st.dataframe(cmp_df, hide_index=True, width="stretch")
+        st.caption("Average win is the mean profit of the winning trades, average loss the mean loss of the losing ones. "
+                   "The ratio is average win divided by average loss, so 2.0 means a win pays twice what a loss costs.")
+
+        st.markdown("##### Keep your swing journal safe")
+        d1, d2 = st.columns(2)
+        d1.download_button("Download swing journal (CSV)", st.session_state.swing_journal.to_csv(index=False),
+                           "swing_journal.csv", "text/csv", key="sw_dl")
+        up = d2.file_uploader("Upload swing journal (CSV)", type="csv", key="sw_up")
+        if up is not None and st.button("Load this swing file", key="sw_load"):
+            st.session_state.swing_journal = swing_norm(pd.read_csv(up))
+            swing_save()
+            st.rerun()
+        st.caption("Streamlit Cloud can reset saved files when the app restarts. Download the swing journal after each trade.")
+
+
+def _days_held(start):
+    """Trading days held so far (weekdays only). Never raises."""
+    try:
+        return int(np.busday_count(pd.Timestamp(start).date(), now_ist().date()))
+    except Exception:
+        return 0
+
+
+def _setup_stats(name, nets):
+    """One row of the four-setup comparison. Missing numbers are shown as a dash, never as 'None'."""
+    s = pd.to_numeric(pd.Series(nets), errors="coerce").dropna()
+    wins = s[s > 0]
+    losses = s[s <= 0]
+    avg_w = float(wins.mean()) if len(wins) else np.nan
+    avg_l = float(losses.mean()) if len(losses) else np.nan
+    ratio = (avg_w / abs(avg_l)) if (len(wins) and len(losses) and avg_l != 0) else np.nan
+    return {"Setup": name, "Trades": int(len(s)),
+            "Wins": int(len(wins)),
+            "Win rate %": (round(len(wins) / len(s) * 100) if len(s) else 0),
+            "Average win (Rs)": (round(avg_w) if avg_w == avg_w else "-"),
+            "Average loss (Rs)": (round(avg_l) if avg_l == avg_l else "-"),
+            "Win / loss ratio": (round(ratio, 2) if ratio == ratio else "-"),
+            "Net P&L (Rs)": (round(float(s.sum())) if len(s) else 0)}
+
+
+def swing_safe():
+    """Safety wrapper: a Swing failure shows a message and never breaks the other tabs."""
+    if "swing_journal" not in st.session_state:
+        st.session_state.swing_journal = swing_load()
+    try:
+        swing_body()
+    except Exception as e:
+        st.error(f"The Swing scan failed: {type(e).__name__}: {e}. Press Refresh Swing data in a minute. "
+                 f"The other tabs are not affected.")
+
+
+# Four main tabs. Intraday re-runs by itself during market hours; BTST, Early Bounce and Swing refresh by button.
 # Two main tabs. Intraday re-runs by itself during market hours; BTST refreshes with its button.
 # Auto refresh: during market hours the intraday body re-runs by itself every 1 or 2 minutes.
 _run_every = ("60s" if every.startswith("1") else "120s") if (auto and market_open()) else None
-main_tabs = st.tabs(["🎯 Intraday", "🌙 BTST Scanner", "🌱 Early Bounce"])
+main_tabs = st.tabs(["🎯 Intraday", "🌙 BTST Scanner", "🌱 Early Bounce", "📆 Swing"])
 with main_tabs[0]:
     st.fragment(run_every=_run_every)(body)()
 with main_tabs[1]:
@@ -2271,3 +2861,8 @@ with main_tabs[1]:
 with main_tabs[2]:
     _eb_run_every = ("60s" if eb_every.startswith("1") else "120s") if (auto and market_open()) else None
     st.fragment(run_every=_eb_run_every)(eb_safe)()
+with main_tabs[3]:
+    # No auto refresh on Swing: it is checked once a day, so a Refresh button is enough.
+    st.fragment(swing_safe)()
+
+
