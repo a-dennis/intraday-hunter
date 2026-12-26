@@ -3516,6 +3516,13 @@ INVEST_BANNER = ("Yahoo fundamentals for Indian stocks can be incomplete or outd
 INVEST_NOTE = ("Investing means holding for years. Prices can stay low for a long time. "
                "Never invest money you may need soon. Learning tool only, not investment advice.")
 FIN_SECTOR = ("Financial Services",)      # banks, NBFCs, insurers and AMCs: the debt test is skipped for these
+# When Yahoo's quote data is empty it gives no sector either, so the app's own peer groups stand in.
+INV_SECTOR_MAP = {"Bank": "Financial Services", "Finance": "Financial Services", "IT": "Technology",
+                  "FMCG": "Consumer Defensive", "Auto": "Consumer Cyclical", "Pharma": "Healthcare",
+                  "Metal": "Basic Materials", "Energy": "Energy", "Realty": "Real Estate",
+                  "Capital goods": "Industrials", "Cement": "Basic Materials", "Telecom": "Communication Services",
+                  "Chemicals": "Basic Materials", "Consumer": "Consumer Cyclical", "Infra": "Industrials",
+                  "PSU": "Industrials", "Power": "Utilities"}
 
 
 def _inv_num(x):
@@ -3564,6 +3571,21 @@ def _stmt_growth(fin, row):
         return None, 0
 
 
+def _stmt_latest(fin, rows):
+    """The latest reported value of the first of these statement lines that Yahoo has, or None."""
+    try:
+        if fin is None:
+            return None
+        for row in rows:
+            if row in fin.index:
+                v = pd.to_numeric(fin.loc[row], errors="coerce").dropna()
+                if len(v):
+                    return float(v.iloc[0])
+    except Exception:
+        pass
+    return None
+
+
 @st.cache_data(ttl=12 * 3600, show_spinner=False)
 def fetch_investing_prices(symbols):
     """Five years of daily closes for the Investing tab, cached for 12 hours. Adjusted for splits and
@@ -3595,10 +3617,18 @@ def fetch_investing_prices(symbols):
 
 
 @st.cache_data(ttl=12 * 3600, show_spinner=False)
-def fetch_investing_fundamentals(symbols):
+def fetch_investing_fundamentals(symbols, prices=()):
     """Yahoo fundamentals for the Investing tab, cached for 12 hours. One worker per stock, so a slow
-    or unknown stock cannot hold up the rest. Whatever Yahoo does not give stays None and is shown as
-    'data not available' - nothing is guessed."""
+    or unknown stock cannot hold up the rest. When Yahoo's quote data is blocked or empty (it often is
+    on a hosted server) the ratios are worked out from the annual statements and the price instead.
+    Whatever is still missing stays None and is shown as 'data not available' - nothing is guessed."""
+    pmap = {}
+    try:
+        for s_, p_ in prices:
+            pmap[s_] = float(p_)
+    except Exception:
+        pmap = {}
+
     def one(s):
         d = {"symbol": s, "name": NAMES.get(s, s), "sector": None, "pe": None, "pb": None, "roe": None,
              "de": None, "margin": None, "div": None, "fcf": None, "rev_cagr": None, "rev_years": 0,
@@ -3612,7 +3642,8 @@ def fetch_investing_fundamentals(symbols):
         except Exception:
             info = {}
         d["name"] = info.get("longName") or info.get("shortName") or d["name"]
-        d["sector"] = info.get("sector") or None
+        d["sector"] = (info.get("sector") or INV_SECTOR_MAP.get(SECTOR_OF.get(s, ""),
+                                                              SECTOR_OF.get(s) or None))
         d["pe"] = _inv_num(info.get("trailingPE"))
         d["pb"] = _inv_num(info.get("priceToBook"))
         d["roe"] = _inv_num(info.get("returnOnEquity"))
@@ -3640,6 +3671,44 @@ def fetch_investing_fundamentals(symbols):
                         d["fcf"] = _inv_num(float(v.iloc[0]))
             except Exception:
                 pass
+        # the ratios below are worked out from the reported statements when Yahoo's quote data is empty
+        try:
+            bs = t.balance_sheet
+        except Exception:
+            bs = None
+        price = pmap.get(s)
+        equity = _stmt_latest(bs, ("Stockholders Equity", "Common Stock Equity",
+                                   "Total Equity Gross Minority Interest"))
+        debt = _stmt_latest(bs, ("Total Debt",))
+        shares = _stmt_latest(bs, ("Ordinary Shares Number", "Share Issued"))
+        ni = _stmt_latest(fin, ("Net Income", "Net Income Common Stockholders"))
+        rev = _stmt_latest(fin, ("Total Revenue", "Operating Revenue", "Net Interest Income"))
+        if d["roe"] is None and ni is not None and equity and equity > 0:
+            d["roe"] = ni / equity
+        if d["de"] is None and debt is not None and equity and equity > 0:
+            d["de"] = debt / equity * 100.0          # same unit as Yahoo's debtToEquity (a percentage)
+        if d["margin"] is None and ni is not None and rev and rev > 0:
+            d["margin"] = ni / rev
+        eps = (ni / shares) if (ni is not None and shares and shares > 0) else None
+        bvps = (equity / shares) if (equity and shares and shares > 0) else None
+        if price and price > 0:
+            if d["pe"] is None and eps and eps > 0:
+                d["pe"] = price / eps
+            if d["pb"] is None and bvps and bvps > 0:
+                d["pb"] = price / bvps
+        if d["div"] is None:
+            try:
+                dv = t.dividends
+                if dv is not None and len(dv):
+                    idx = dv.index
+                    cutoff = (pd.Timestamp.now(tz=idx.tz) if getattr(idx, "tz", None)
+                              else pd.Timestamp.now()) - pd.Timedelta(days=365)
+                    last = dv[idx >= cutoff]
+                    if len(last) and price and price > 0:
+                        d["div"] = float(last.sum()) / price * 100.0
+            except Exception:
+                pass
+        d["fin"] = bool(d["sector"] in FIN_SECTOR) or (SECTOR_OF.get(s, "") in ("Bank", "Finance"))
         return d
 
     out = {}
@@ -3672,7 +3741,7 @@ def invest_score(sym, close, fund, sector_pe):
         high52 = float(np.max(win52))
         peak5 = float(np.max(c))
         ret5 = (price / float(c[0]) - 1) * 100 if float(c[0]) > 0 else None
-        fin = fund.get("sector") in FIN_SECTOR
+        fin = bool(fund.get("fin")) or fund.get("sector") in FIN_SECTOR
 
         parts = {"Quality": [], "Growth": [], "Valuation": [], "Dividend": [], "Entry": []}
 
@@ -3867,7 +3936,8 @@ When the debt test is skipped for a bank or financial, the quality part is scale
             ipx = {}
             st.error(f"Could not get prices: {e}")
         try:
-            ifund = fetch_investing_fundamentals(tuple(symbols))
+            ifund = fetch_investing_fundamentals(
+                tuple(symbols), tuple((s_, float(ipx[s_][-1])) for s_ in symbols if s_ in ipx))
         except Exception as e:
             ifund = {}
             st.error(f"Could not get fundamentals: {e}")
