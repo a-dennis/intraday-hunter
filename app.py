@@ -5,6 +5,7 @@ What changed from v2:
   * The old 5-stage strict funnel (a stock had to pass every stage) is gone.
   * Every stock now gets a score from 0 to 100 and the best ones are ranked.
     The list is never empty, even on a quiet day.
+A sixth tab (Investing) scores good-quality companies for long-term buying in parts.
 Kept as before: login, professional look, paper trading, journal, chart.
 Everything is in this one file: replace app.py on GitHub and reboot the app.
 """
@@ -444,6 +445,8 @@ with st.sidebar:
     st.markdown("**Positional**")
     pos_min = st.slider("Minimum score (Positional)", 0, 100, 65, 5)
     pos_risk = st.number_input("Risk per Positional trade (Rs)", 50, 100000, 500, 50)
+    st.markdown("**Investing (long term)**")
+    inv_min = st.slider("Minimum score (Investing)", 0, 100, 50, 5)
     auto = st.checkbox("Auto refresh during market hours", True)
     show_why = st.checkbox("Show news and move reason", True)
     every = st.selectbox("Refresh every", ["1 minute", "2 minutes"], index=1)
@@ -3505,7 +3508,551 @@ def positional_safe():
 
 
 
-main_tabs = st.tabs(["🎯 Intraday", "🌙 BTST Scanner", "🌱 Early Bounce", "📆 Swing", "🏔️ Positional"])
+# ============================================================ Investing tab (sixth tab, long-term, not a trading signal)
+INVEST_LIST = "investing_list.csv"
+INVEST_COLS = ["id", "added", "symbol", "name", "price", "score", "reason"]
+INVEST_BANNER = ("Yahoo fundamentals for Indian stocks can be incomplete or outdated. "
+                 "Check the company on Screener.in or the annual report before investing.")
+INVEST_NOTE = ("Investing means holding for years. Prices can stay low for a long time. "
+               "Never invest money you may need soon. Learning tool only, not investment advice.")
+FIN_SECTOR = ("Financial Services",)      # banks, NBFCs, insurers and AMCs: the debt test is skipped for these
+
+
+def _inv_num(x):
+    """A number from Yahoo as a float, or None. Never a guess, never a crash."""
+    try:
+        if x is None:
+            return None
+        v = float(x)
+        if v != v or v in (float("inf"), float("-inf")):
+            return None
+        return v
+    except Exception:
+        return None
+
+
+def _inv_txt(x, dp=2, suffix="", scale=1.0, plus=False):
+    """Text for a card. Never prints None, nan or inf: a missing number reads 'data not available'."""
+    v = _inv_num(x)
+    if v is None:
+        return "data not available"
+    v = v * scale
+    if plus:
+        return f"{v:+,.{dp}f}{suffix}"
+    return f"{v:,.{dp}f}{suffix}"
+
+
+def _stmt_growth(fin, row):
+    """Growth per year from the annual statements: the latest year against the oldest of the last
+    three to five years. Returns (percent per year, years used), or (None, 0) when Yahoo has no
+    usable history. Nothing is estimated."""
+    try:
+        if fin is None or row not in fin.index:
+            return None, 0
+        s = pd.to_numeric(fin.loc[row], errors="coerce").dropna()
+        if len(s) < 2:
+            return None, 0
+        s = s.iloc[:5]
+        newest, oldest = float(s.iloc[0]), float(s.iloc[-1])
+        yrs = len(s) - 1
+        if oldest <= 0 or yrs < 1:
+            return None, 0
+        if newest <= 0:                      # profit turned into a loss: negative, not a guess
+            return -100.0, yrs
+        return ((newest / oldest) ** (1.0 / yrs) - 1) * 100, yrs
+    except Exception:
+        return None, 0
+
+
+@st.cache_data(ttl=12 * 3600, show_spinner=False)
+def fetch_investing_prices(symbols):
+    """Five years of daily closes for the Investing tab, cached for 12 hours. Adjusted for splits and
+    dividends, so the 5-year return is real. A bad symbol or a bad batch is skipped, never a crash."""
+    out = {}
+    for i in range(0, len(symbols), CHUNK):
+        part = symbols[i:i + CHUNK]
+        tick = [s + ".NS" for s in part]
+        try:
+            raw = yf.download(tick, period="5y", interval="1d", group_by="ticker", auto_adjust=True,
+                              progress=False, threads=True)
+        except Exception:
+            continue
+        for s, t in zip(part, tick):
+            try:
+                if isinstance(raw.columns, pd.MultiIndex):
+                    if t not in set(raw.columns.get_level_values(0)):
+                        continue
+                    d = raw[t]
+                else:
+                    d = raw
+                c = pd.to_numeric(d["Close"], errors="coerce").dropna()
+                if len(c) < 60:
+                    continue
+                out[s] = c.to_numpy(float)
+            except Exception:
+                continue
+    return out
+
+
+@st.cache_data(ttl=12 * 3600, show_spinner=False)
+def fetch_investing_fundamentals(symbols):
+    """Yahoo fundamentals for the Investing tab, cached for 12 hours. One worker per stock, so a slow
+    or unknown stock cannot hold up the rest. Whatever Yahoo does not give stays None and is shown as
+    'data not available' - nothing is guessed."""
+    def one(s):
+        d = {"symbol": s, "name": NAMES.get(s, s), "sector": None, "pe": None, "pb": None, "roe": None,
+             "de": None, "margin": None, "div": None, "fcf": None, "rev_cagr": None, "rev_years": 0,
+             "earn_cagr": None, "earn_years": 0, "rev_basis": "revenue"}
+        try:
+            t = yf.Ticker(s + ".NS")
+        except Exception:
+            return d
+        try:
+            info = t.info or {}
+        except Exception:
+            info = {}
+        d["name"] = info.get("longName") or info.get("shortName") or d["name"]
+        d["sector"] = info.get("sector") or None
+        d["pe"] = _inv_num(info.get("trailingPE"))
+        d["pb"] = _inv_num(info.get("priceToBook"))
+        d["roe"] = _inv_num(info.get("returnOnEquity"))
+        d["de"] = _inv_num(info.get("debtToEquity"))
+        d["margin"] = _inv_num(info.get("profitMargins"))
+        d["div"] = _inv_num(info.get("dividendYield"))
+        d["fcf"] = _inv_num(info.get("freeCashflow"))
+        try:
+            fin = t.financials
+        except Exception:
+            fin = None
+        d["rev_cagr"], d["rev_years"] = _stmt_growth(fin, "Total Revenue")
+        if d["rev_cagr"] is None:
+            # banks do not report a Total Revenue line; net interest income is their top line
+            d["rev_cagr"], d["rev_years"] = _stmt_growth(fin, "Net Interest Income")
+            if d["rev_cagr"] is not None:
+                d["rev_basis"] = "net interest income"
+        d["earn_cagr"], d["earn_years"] = _stmt_growth(fin, "Net Income")
+        if d["fcf"] is None:
+            try:
+                cf = t.cashflow
+                if cf is not None and "Free Cash Flow" in cf.index:
+                    v = pd.to_numeric(cf.loc["Free Cash Flow"], errors="coerce").dropna()
+                    if len(v):
+                        d["fcf"] = _inv_num(float(v.iloc[0]))
+            except Exception:
+                pass
+        return d
+
+    out = {}
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        futs = [ex.submit(one, s) for s in symbols]
+        for f in futs:
+            try:
+                r = f.result()
+                out[r["symbol"]] = r
+            except Exception:
+                continue
+    return out
+
+
+def invest_score(sym, close, fund, sector_pe):
+    """Score one company from 0 to 100 for long-term buying:
+    quality 35, growth 25, valuation 20, dividend and stability 10, entry zone 10.
+    A number Yahoo does not give scores 0 for that part and is shown as 'data not available' -
+    it is never guessed. The debt test is skipped for banks and financials, and only then is the
+    quality part scaled back up to 35. Returns None when there is no usable price history."""
+    try:
+        c = np.asarray(close, float)
+        if len(c) < 60:
+            return None
+        price = float(c[-1])
+        if price <= 0:
+            return None
+        sma200 = float(np.mean(c[-200:])) if len(c) >= 200 else None
+        win52 = c[-252:] if len(c) >= 252 else c
+        high52 = float(np.max(win52))
+        peak5 = float(np.max(c))
+        ret5 = (price / float(c[0]) - 1) * 100 if float(c[0]) > 0 else None
+        fin = fund.get("sector") in FIN_SECTOR
+
+        parts = {"Quality": [], "Growth": [], "Valuation": [], "Dividend": [], "Entry": []}
+
+        def put(part, label, ok, pts, shown, note=""):
+            parts[part].append({"label": label, "ok": bool(ok), "pts": float(pts) if ok else 0.0,
+                                "max": float(pts), "shown": shown, "note": note})
+
+        # ---- A. Quality (35)
+        roe = fund.get("roe")
+        put("Quality", "Return on equity above 15%", roe is not None and roe * 100 > 15, 12,
+            _inv_txt(roe, 1, "%", 100))
+        de = fund.get("de")
+        if fin:
+            put("Quality", "Debt-to-equity test", False, 0, "skipped", "Skipped for banks and financials")
+        else:
+            put("Quality", "Debt-to-equity below 0.5", de is not None and de / 100 < 0.5, 8,
+                _inv_txt(de, 2, "", 0.01))
+        mg = fund.get("margin")
+        put("Quality", "Profit margin at least 8%", mg is not None and mg * 100 >= 8, 8,
+            _inv_txt(mg, 1, "%", 100))
+        fcf = fund.get("fcf")
+        put("Quality", "Free cash flow positive", fcf is not None and fcf > 0, 7,
+            (f"Rs {fcf / 1e7:,.0f} cr" if fcf is not None else "data not available"))
+
+        # ---- B. Growth (25): revenue and profit over the last 3 to 5 years
+        rc, ry = fund.get("rev_cagr"), fund.get("rev_years") or 0
+        put("Growth", f"Revenue growth positive ({fund.get('rev_basis', 'revenue')})", rc is not None and rc > 0, 13,
+            (f"{rc:+.1f}%/yr over {ry}y" if rc is not None and ry else "data not available"))
+        ec, ey = fund.get("earn_cagr"), fund.get("earn_years") or 0
+        put("Growth", "Profit growth positive", ec is not None and ec > 0, 12,
+            (f"{ec:+.1f}%/yr over {ey}y" if ec is not None and ey else "data not available"))
+
+        # ---- C. Valuation (20)
+        pe = fund.get("pe")
+        put("Valuation", "P/E below 40", pe is not None and 0 < pe < 40, 10, _inv_txt(pe, 1))
+        put("Valuation", "P/E not far above the sector's usual range", pe is not None and sector_pe is not None
+            and 0 < pe <= 1.25 * sector_pe, 10,
+            (_inv_txt(pe, 1) + (f" vs sector median {sector_pe:,.1f}" if sector_pe is not None
+                                else " · sector median not available")))
+
+        # ---- D. Dividend and stability (10)
+        dv = fund.get("div")
+        put("Dividend", "Pays a dividend", dv is not None and dv > 0, 5, _inv_txt(dv, 2, "%"))
+        put("Dividend", "Has not fallen more than 50% from its 5-year peak", price >= 0.5 * peak5, 5,
+            f"{_inv_txt(price / peak5 - 1, 1, '%', 100, plus=True)} from the peak")
+
+        # ---- E. Entry zone (10)
+        put("Entry", "Price within 15% of the 200-day average",
+            sma200 is not None and abs(price / sma200 - 1) <= 0.15, 5, _inv_txt(sma200, 2))
+        put("Entry", "Not more than 10% below the 52-week high", price >= 0.90 * high52, 5,
+            f"{_inv_txt(price / high52 - 1, 1, '%', 100, plus=True)} from the 52-week high")
+
+        # quality is scaled to 35 when the debt test is skipped (banks and financials only)
+        q_possible = sum(x["max"] for x in parts["Quality"])
+        q_earned = sum(x["pts"] for x in parts["Quality"])
+        quality = 35.0 * q_earned / q_possible if q_possible > 0 else 0.0
+        growth = sum(x["pts"] for x in parts["Growth"])
+        val = sum(x["pts"] for x in parts["Valuation"])
+        divd = sum(x["pts"] for x in parts["Dividend"])
+        entry = sum(x["pts"] for x in parts["Entry"])
+        total = quality + growth + val + divd + entry
+        checks = [x for part in ("Quality", "Growth", "Valuation", "Dividend", "Entry") for x in parts[part]]
+        shown = [x for x in checks if not (x["max"] == 0 and x["shown"] == "skipped")]
+        return {"Symbol": sym, "Name": fund.get("name") or NAMES.get(sym, sym), "Sector": fund.get("sector") or "",
+                "Score": round(float(total), 1), "Quality": round(quality, 1), "Growth": round(growth, 1),
+                "Valuation": round(val, 1), "Dividend": round(divd, 1), "Entry": round(entry, 1),
+                "ticks": sum(1 for x in shown if x["ok"]), "tot": len(shown), "checks": checks,
+                "Price": round(price, 2), "PE": _inv_txt(pe, 1), "PB": _inv_txt(fund.get("pb"), 2),
+                "ROE": _inv_txt(roe, 1, "%", 100),
+                "DE": ("skipped (bank/financial)" if fin else _inv_txt(de, 2, "", 0.01)),
+                "Div": _inv_txt(dv, 2, "%"), "Ret5": _inv_txt(ret5, 0, "%", 1, plus=True),
+                "SMA200": _inv_txt(sma200, 2), "FromHigh": _inv_txt(price / high52 - 1, 1, "%", 100, plus=True),
+                "Fin": fin, "_price": price, "_pe": pe,
+                "_perel": ((pe / sector_pe) if (pe is not None and sector_pe) else 99.0)}
+    except Exception:
+        return None
+
+
+def inv_card_html(idx, r, res_html, news_h):
+    """One Investing card, as HTML. Built in one place so every card looks the same."""
+    sec_txt = f' · {_html.escape(r["Sector"])}' if r["Sector"] else ""
+    checks = "".join(
+        f'<div class="sub">{"✅" if x["ok"] else ("➖" if x["max"] == 0 else "❌")} {_html.escape(x["label"])}: '
+        f'<b>{_html.escape(x["shown"])}</b>'
+        + (f' <i class="tg">{_html.escape(x["note"])}</i>' if x["note"] else "") + '</div>'
+        for x in r["checks"])
+    chips = "".join(f"<span>{nm} {r[nm]:.0f}/{mx}</span>" for nm, mx in
+                    [("Quality", 35), ("Growth", 25), ("Valuation", 20), ("Dividend", 10), ("Entry", 10)])
+    return "".join([
+        f'<div class="pick long"><h3>#{idx + 1} {r["Symbol"]}<span class="pill score">{r["Score"]:.0f}/100</span></h3>',
+        f'<div class="bar"><i style="width:{min(float(r["Score"]), 100):.0f}%"></i></div>',
+        f'<div class="sub">{_html.escape(r["Name"])}{sec_txt}</div>',
+        f'<div class="grid"><div>Price<b>{r["Price"]:,.2f}</b></div><div>P/E<b>{r["PE"]}</b></div>'
+        f'<div>Price/Book<b>{r["PB"]}</b></div>',
+        f'<div>ROE<b>{r["ROE"]}</b></div><div>Debt/Equity<b>{r["DE"]}</b></div>'
+        f'<div>Dividend yield<b>{r["Div"]}</b></div>',
+        f'<div>5-year return<b>{r["Ret5"]}</b></div><div>200-day average<b>{r["SMA200"]}</b></div>'
+        f'<div>From 52-week high<b>{r["FromHigh"]}</b></div></div>',
+        f'<div class="sub"><b>Checks: {int(r["ticks"])} of {int(r["tot"])}</b></div>',
+        checks,
+        res_html,
+        news_h,
+        f'<div class="chips">{chips}</div>', '</div>'])
+
+
+def inv_norm(df):
+    for c_ in INVEST_COLS:
+        if c_ not in df.columns:
+            df[c_] = np.nan
+    df = df[INVEST_COLS].copy()
+    for c_ in ("added", "symbol", "name", "reason"):
+        df[c_] = df[c_].fillna("").astype(str)
+    for c_ in ("id", "price", "score"):
+        df[c_] = pd.to_numeric(df[c_], errors="coerce")
+    return df
+
+
+def inv_load():
+    if os.path.exists(INVEST_LIST):
+        try:
+            return inv_norm(pd.read_csv(INVEST_LIST))
+        except Exception:
+            pass
+    return inv_norm(pd.DataFrame(columns=INVEST_COLS))
+
+
+def inv_save():
+    try:
+        st.session_state.investing_list.to_csv(INVEST_LIST, index=False)
+    except Exception:
+        pass
+
+
+def inv_add(sym, name, price, score, reason):
+    j = st.session_state.investing_list
+    nid = int(pd.to_numeric(j["id"], errors="coerce").max() + 1) if len(j) else 1
+    new = {"id": nid, "added": now_ist().strftime("%Y-%m-%d"), "symbol": sym, "name": name,
+           "price": round(float(price), 2), "score": score, "reason": (reason or "").strip()}
+    st.session_state.investing_list = inv_norm(pd.concat([j, pd.DataFrame([new])], ignore_index=True))
+    inv_save()
+
+
+def inv_news_html(sym):
+    """The same news section as the other tabs: the latest headlines for this stock, with source and age."""
+    try:
+        news = get_news(sym)
+    except Exception:
+        news = []
+    if not news:
+        return '<div class="why"><b>News</b><div class="sub">No fresh news found in the last 48 hours.</div></div>'
+    h = '<div class="why"><b>News</b>'
+    for x in news:
+        tag = f'<i class="tg">{x["tag"]}</i> ' if x.get("tag") else ""
+        h += (f'<div class="nw">{tag}<a href="{_html.escape(x["link"], quote=True)}" target="_blank" '
+              f'rel="noopener noreferrer">{_html.escape(x["title"][:110])}</a> '
+              f'<span class="sub">{_html.escape(x["source"])}, {ago(x["age_h"])}</span></div>')
+    return h + "</div>"
+
+
+def investing_body():
+    """The whole Investing tab. Wrapped by investing_safe() so a failure here can never break the other five tabs."""
+    st.markdown('<div class="note">The Investing tab looks for <b>good-quality companies at a reasonable price</b> '
+                'to buy in small parts over time and hold for years. It is <b>not</b> a trading signal tab: '
+                'no entry, stop or target.</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="warn"><b>Read this first:</b> {_html.escape(INVEST_BANNER)}</div>', unsafe_allow_html=True)
+    with st.expander("ℹ️ How the Investing score works", expanded=False):
+        st.markdown("""
+Every company gets up to **100 points**, from Yahoo fundamentals and 5 years of daily prices:
+- **Quality (35):** return on equity above 15% (12), debt-to-equity below 0.5 (8, **skipped for banks and financials** because their debt is their business), profit margin of at least 8% (8), and positive free cash flow (7).
+- **Growth (25):** revenue growth positive (13) and profit growth positive (12) over the last 3 to 5 years, from the annual statements. For banks the revenue line is net interest income, because Yahoo has no total revenue for them.
+- **Valuation (20):** P/E below 40 (10), and P/E not more than 25% above the median P/E of the other stocks in the same sector in this scan (10). P/E and price-to-book are shown on every card.
+- **Dividend and stability (10):** pays a dividend (5), and the price has not fallen more than 50% from its 5-year peak (5).
+- **Entry zone (10):** price within 15% of the 200-day average (5), and no more than 10% below the 52-week high (5), so you are not buying at the very top or into a falling market.
+
+When the debt test is skipped for a bank or financial, the quality part is scaled back up to 35 so the score stays comparable. **Any number Yahoo does not give scores 0 for that part and is shown as "data not available". Nothing is guessed.**
+
+**Buy in parts:** enter a total amount and it is split into four equal parts. Buy one part now, then one part in each of the next three months, or bring a later part forward if the price falls 8 to 10% below your first buy. This is a habit helper, not a prediction.
+""")
+    st.markdown(f'<div class="warn"><b>{_html.escape(INVEST_NOTE)}</b></div>', unsafe_allow_html=True)
+
+    rc = st.columns([1, 3])
+    if rc[0].button("Refresh investing data", key="inv_refresh"):
+        st.cache_data.clear()
+        st.rerun()
+    rc[1].caption("Prices are 5 years of daily closes, adjusted for splits and dividends. Prices and fundamentals are "
+                  "cached for 12 hours, so this tab is quick after the first load.")
+
+    with st.spinner("Getting 5 years of prices and Yahoo fundamentals (the first load takes about a minute, then it is cached for 12 hours)..."):
+        try:
+            ipx = fetch_investing_prices(tuple(symbols))
+        except Exception as e:
+            ipx = {}
+            st.error(f"Could not get prices: {e}")
+        try:
+            ifund = fetch_investing_fundamentals(tuple(symbols))
+        except Exception as e:
+            ifund = {}
+            st.error(f"Could not get fundamentals: {e}")
+    if not ipx or not ifund:
+        st.warning("Yahoo did not return enough data for the Investing tab. Press Refresh investing data in a minute.")
+        return
+
+    # sector median P/E from the stocks in this scan, so "the sector's usual range" is measured, not guessed
+    sec_pe = {}
+    try:
+        buckets = {}
+        for s_, f_ in ifund.items():
+            if f_.get("sector") and f_.get("pe") and 0 < f_["pe"] < 300:
+                buckets.setdefault(f_["sector"], []).append(f_["pe"])
+        for k_, v_ in buckets.items():
+            if len(v_) >= 3:
+                sec_pe[k_] = float(np.median(v_))
+    except Exception:
+        sec_pe = {}
+
+    rows, skipped = [], []
+    for s in symbols:
+        try:
+            if s not in ipx or s not in ifund:
+                skipped.append(s)
+                continue
+            r = invest_score(s, ipx[s], ifund[s], sec_pe.get(ifund[s].get("sector")))
+            if r:
+                rows.append(r)
+            else:
+                skipped.append(s)
+        except Exception:
+            skipped.append(s)                    # a bad stock is skipped, the scan continues
+    df = pd.DataFrame(rows)
+    if len(df):
+        # equal scores are broken by the cheaper stock first (P/E against the sector median), so the top of
+        # the list is the better value among the tied names, not just the first one in the list
+        df = df.sort_values(["Score", "ticks", "_perel"], ascending=[False, False, True]).reset_index(drop=True)
+    else:
+        df = pd.DataFrame()
+
+    good = df[df.Score >= inv_min].head(15) if len(df) else pd.DataFrame()
+    if not len(good) and len(df):
+        good = df.head(15)
+    k = st.columns(4)
+    for col, val, lab in zip(k, [len(ipx), len(df), len(good), now_ist().strftime("%H:%M:%S")],
+                             ["Stocks with prices", "Scored", f"Score {inv_min}+ (top 15)",
+                              "Last updated (IST)"]):
+        col.markdown(f'<div class="kpi"><b>{val}</b><span>{lab.upper()}</span></div>', unsafe_allow_html=True)
+
+    # what Yahoo actually gave back, said plainly
+    try:
+        cov = [("ROE", sum(1 for r in rows if r["ROE"] != "data not available")),
+               ("debt-to-equity", sum(1 for r in rows if r["DE"] not in ("data not available", "skipped (bank/financial)"))),
+               ("P/E", sum(1 for r in rows if r["PE"] != "data not available")),
+               ("revenue history", sum(1 for r in rows if "data not available" not in r["checks"][4]["shown"])),
+               ("profit history", sum(1 for r in rows if "data not available" not in r["checks"][5]["shown"])),
+               ("free cash flow", sum(1 for r in rows if "data not available" not in r["checks"][3]["shown"]))]
+        st.caption(f"Fundamentals Yahoo returned for these {len(rows)} companies: "
+                   + " · ".join(f"{nm} {c_}/{len(rows)}" for nm, c_ in cov)
+                   + ". Missing numbers score 0 for that part and are shown as data not available.")
+    except Exception:
+        pass
+
+    st.markdown("##### Top companies for the long term")
+    if not len(df):
+        st.info("No company could be scored from the data Yahoo returned. Press Refresh investing data in a minute.")
+    else:
+        st.text_input("Your reason for saving (one line) - used when you press Save on a card below",
+                      key="inv_reason", placeholder="e.g. Strong brand, steady 15% growth, good dividend")
+        news_html = {}
+        try:
+            with ThreadPoolExecutor(max_workers=5) as ex:
+                futs = {s_: ex.submit(inv_news_html, s_) for s_ in list(good.Symbol)}
+                for s_, f in futs.items():
+                    try:
+                        news_html[s_] = f.result(timeout=10)
+                    except Exception:
+                        news_html[s_] = ""
+        except Exception:
+            news_html = {}
+        cols = st.columns(3)
+        for idx, (_, r) in enumerate(good.iterrows()):
+            res = result_soon(r["Symbol"], now_ist().strftime("%Y-%m-%d"), 21)
+            if res.get("within"):
+                res_html = (f'<div class="warn">Results on {_html.escape(res["date"])}, within 21 days. '
+                            f'The price can jump either way on the day.</div>')
+            elif res.get("known"):
+                res_html = f'<div class="sub">Next results: {_html.escape(res["date"])}</div>'
+            else:
+                res_html = '<div class="sub">Results date not available from Yahoo. Check NSE before investing.</div>'
+            html = inv_card_html(idx, r, res_html, news_html.get(r["Symbol"], ""))
+            with cols[idx % 3]:
+                st.markdown(html, unsafe_allow_html=True)
+                if st.button("Save to my long-term list", key=f"inv_save_{r['Symbol']}_{idx}"):
+                    j = st.session_state.investing_list
+                    if len(j[j.symbol == r["Symbol"]]):
+                        st.warning("Already in your long-term list.")
+                    else:
+                        inv_add(r["Symbol"], r["Name"], r["_price"], r["Score"], st.session_state.get("inv_reason", ""))
+                        st.success("Saved to My long-term list below.")
+        st.caption("Scores rank companies against each other today. A high score is not a promise: a good company can "
+                   "still be a bad buy at the wrong price. News comes from free public sources and can be delayed.")
+        with st.expander("All scores"):
+            show = ["Symbol", "Score", "ticks", "tot", "Quality", "Growth", "Valuation", "Dividend", "Entry",
+                    "PE", "ROE", "DE", "Div", "Ret5"]
+            st.dataframe(df[show].rename(columns={"ticks": "Ticks", "tot": "of"}), hide_index=True, width="stretch")
+            if skipped:
+                st.write(f"Skipped (no data from Yahoo or not enough price history): {', '.join(skipped)}")
+
+        # ---------------------------------------------------- buy in parts helper
+        st.markdown("##### 💰 Buy in parts helper")
+        st.caption("Four equal parts instead of one big buy: you buy the same amount four times, so a fall gives you a "
+                   "cheaper average price. This is a habit helper, not a prediction.")
+        pa, pb = st.columns(2)
+        psym = pa.selectbox("Stock", list(good.Symbol), key="inv_part_sym")
+        pamt = pb.number_input("Total amount to invest (Rs)", 1000, 10000000, 20000, 1000, key="inv_part_amt")
+        prow = good[good.Symbol == psym].iloc[0]
+        pprice = float(prow["_price"])
+        part = pamt / 4.0
+        qty = int(part // pprice) if pprice > 0 else 0
+        st.markdown(f"**{psym}** at about Rs {pprice:,.2f} · Rs {pamt:,.0f} in total = **4 parts of "
+                    f"Rs {part:,.0f}** (about {qty} share{'s' if qty != 1 else ''} a part at today's price)")
+        parts_df = pd.DataFrame([
+            {"Part": "Part 1", "When": "Now", "Amount (Rs)": round(part), "Shares at today's price": qty},
+            {"Part": "Part 2", "When": "In 1 month", "Amount (Rs)": round(part), "Shares at today's price": qty},
+            {"Part": "Part 3", "When": "In 2 months", "Amount (Rs)": round(part), "Shares at today's price": qty},
+            {"Part": "Part 4", "When": "In 3 months", "Amount (Rs)": round(part), "Shares at today's price": qty},
+        ])
+        st.dataframe(parts_df, hide_index=True, width="stretch")
+        st.markdown(f'<div class="note">Or bring a later part forward if the price falls below your first buy: '
+                    f'<b>8% dip = Rs {pprice * 0.92:,.2f}</b>, <b>10% dip = Rs {pprice * 0.90:,.2f}</b>. '
+                    f'Shares are only an estimate at today\'s price; your broker will fill at the real price.</div>',
+                    unsafe_allow_html=True)
+
+    # -------------------------------------------------------- my long-term list
+    st.markdown("##### ⭐ My long-term list")
+    j = st.session_state.investing_list
+    if len(j):
+        show = j[["added", "symbol", "name", "price", "score", "reason"]].rename(columns={
+            "added": "Date saved", "symbol": "Symbol", "name": "Company", "price": "Price when saved",
+            "score": "Score when saved", "reason": "My reason"})
+        st.dataframe(show.sort_values("Date saved", ascending=False), hide_index=True, width="stretch")
+        e1, e2 = st.columns([1, 2])
+        pick = e1.selectbox("Edit a saved stock", list(j.id.astype(int)), key="inv_edit_id",
+                            format_func=lambda i: f'{j[j.id == i].symbol.iloc[0]} ({j[j.id == i].added.iloc[0]})')
+        cur = j[j.id == pick]
+        txt = e2.text_input("One-line reason", str(cur.reason.iloc[0]) if len(cur) else "", key="inv_edit_reason")
+        b1, b2 = st.columns([1, 1])
+        if b1.button("Save reason", key="inv_reason_save"):
+            jj = st.session_state.investing_list
+            jj.loc[jj.id == pick, "reason"] = (txt or "").strip()
+            st.session_state.investing_list = inv_norm(jj)
+            inv_save()
+            st.success("Reason saved.")
+        if b2.button("Remove from the list", key="inv_del"):
+            st.session_state.investing_list = inv_norm(j[j.id != pick])
+            inv_save()
+            st.rerun()
+    else:
+        st.caption("Nothing saved yet. Press Save to my long-term list on a card above.")
+    d1, d2 = st.columns(2)
+    d1.download_button("Download my long-term list (CSV)", st.session_state.investing_list.to_csv(index=False),
+                       "investing_list.csv", "text/csv", key="inv_dl")
+    up = d2.file_uploader("Upload my long-term list (CSV)", type="csv", key="inv_up")
+    if up is not None and st.button("Load this file", key="inv_load_btn"):
+        st.session_state.investing_list = inv_norm(pd.read_csv(up))
+        inv_save()
+        st.rerun()
+    st.caption("Streamlit Cloud can reset saved files when the app restarts, so download this list now and then. "
+               + INVEST_NOTE)
+
+
+def investing_safe():
+    """Safety wrapper: an Investing failure shows a message and never breaks the other five tabs."""
+    if "investing_list" not in st.session_state:
+        st.session_state.investing_list = inv_load()
+    try:
+        investing_body()
+    except Exception as e:
+        st.error(f"The investing scan failed: {type(e).__name__}: {e}. Press Refresh investing data in a minute. "
+                 f"The other tabs are not affected.")
+
+
+main_tabs = st.tabs(["🎯 Intraday", "🌙 BTST Scanner", "🌱 Early Bounce", "📆 Swing", "🏔️ Positional", "💎 Investing"])
 with main_tabs[0]:
     st.fragment(run_every=_run_every)(body)()
 with main_tabs[1]:
@@ -3519,5 +4066,8 @@ with main_tabs[3]:
 with main_tabs[4]:
     # No auto refresh on Positional: it is checked once or twice a week, so a Refresh button is enough.
     st.fragment(positional_safe)()
+with main_tabs[5]:
+    # No auto refresh on Investing: long-term data, cached for 12 hours, so a Refresh button is enough.
+    st.fragment(investing_safe)()
 
 
