@@ -3885,15 +3885,21 @@ def inv_add(sym, name, price, score, reason):
 
 
 def inv_news_html(sym):
-    """The same news section as the other tabs: the latest headlines for this stock, with source and age."""
+    """The same news section as the other tabs, but only headlines that name this company. When none of the
+    fetched headlines names it, the card says so instead of repeating a market story on every card."""
     try:
         news = get_news(sym)
     except Exception:
         news = []
-    if not news:
-        return '<div class="why"><b>News</b><div class="sub">No fresh news found in the last 48 hours.</div></div>'
+    name = NAMES.get(sym, sym)
+    mine = [x for x in (news or []) if _relevant(x.get("title", ""), sym, name)]
+    if not mine:
+        return ('<div class="why"><b>News</b><div class="sub">No company news found for this stock in the last '
+                '48 hours.</div>'
+                f'<div class="sub"><a href="{NSE_ANN}" target="_blank" rel="noopener noreferrer">NSE corporate '
+                'announcements</a></div></div>')
     h = '<div class="why"><b>News</b>'
-    for x in news:
+    for x in mine[:3]:
         tag = f'<i class="tg">{x["tag"]}</i> ' if x.get("tag") else ""
         h += (f'<div class="nw">{tag}<a href="{_html.escape(x["link"], quote=True)}" target="_blank" '
               f'rel="noopener noreferrer">{_html.escape(x["title"][:110])}</a> '
